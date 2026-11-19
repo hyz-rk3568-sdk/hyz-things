@@ -1,4 +1,5 @@
 //! Persistent question-and-stem-scoped AI review.
+use super::ai_prompt::image_path_section;
 use super::data_analysis::CodexConfig;
 use crate::application::question_bank::{
     attachments::{validate_image, MAX_IMAGES_PER_MESSAGE},
@@ -427,22 +428,6 @@ fn initial_prompt(
             "【用户要求】\n{value}\n在不违反事实与格式要求的前提下优先满足。\n\n"
         ))
     )
-}
-
-/// Give the agent the server-generated temporary paths so the OCR script can
-/// be invoked without guessing a filename. The paths are already validated.
-fn image_path_section(images: &[String]) -> String {
-    if images.is_empty() {
-        return String::new();
-    }
-    let mut section = String::from("\n【本次临时图片路径（仅用于 hyz-image-ocr）】\n");
-    for path in images {
-        section.push_str("- ");
-        section.push_str(path);
-        section.push('\n');
-    }
-    section.push_str("需要 OCR 时把对应路径直接传给固定脚本；不要读取其他目录。\n");
-    section
 }
 
 #[async_trait::async_trait]
