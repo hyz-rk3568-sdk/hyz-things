@@ -94,7 +94,7 @@ pub(crate) fn ai_reply(props: &AiReplyProps) -> Html {
             if *showing_source {
                 <pre class="whitespace-pre-wrap break-words text-sm" data-testid="question-bank-ai-source">{props.content.clone()}</pre>
             }
-            <div hidden={*showing_source} ref={math_root} class="study-markdown text-base leading-7" data-ai-diagram-source="true">
+            <div hidden={*showing_source} ref={math_root} class="study-markdown text-base leading-7 text-base-content/75" data-ai-diagram-source="true">
                 {(*rendered).clone()}
             </div>
             <div class="relative flex justify-end items-center gap-2">

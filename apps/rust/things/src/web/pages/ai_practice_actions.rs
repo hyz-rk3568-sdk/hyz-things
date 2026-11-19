@@ -198,22 +198,17 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
     let has_messages = !conversation.messages.is_empty();
     let status = ai_conversation_status_label(Some(conversation.status.as_str()), running);
     let scroller = use_node_ref();
-    {
-        let scroller = scroller.clone();
-        use_effect_with(
-            (
-                conversation.messages.len(),
-                conversation.partial.len(),
-                conversation.status.clone(),
-            ),
-            move |_| {
-                if let Some(element) = scroller.cast::<web_sys::HtmlElement>() {
-                    element.set_scroll_top(element.scroll_height());
-                }
-                || ()
-            },
-        );
-    }
+    let reset = conversation.messages.is_empty() && conversation.partial.is_empty();
+    let (new_content, on_messages_scroll, scroll_to_bottom, _follow_now) = use_follow_bottom(
+        scroller.clone(),
+        (
+            conversation.messages.len(),
+            conversation.partial.len(),
+            conversation.status.clone(),
+        ),
+        reset,
+        Callback::from(|_| ()),
+    );
     let can_send = !conversation.busy
         && (!has_messages
             || !conversation.draft.trim().is_empty()
@@ -225,6 +220,11 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
     };
     let composer = html! {
         <AiComposerArea test_id="ai-practice-agent-composer-area">
+            if *new_content {
+                <button type="button" class="btn btn-circle btn-sm absolute bottom-full left-1/2 z-10 -translate-x-1/2 border border-base-content/15 bg-base-100 shadow-md"
+                    aria-label="有新内容，回到底部" data-testid="ai-practice-agent-scroll-bottom"
+                    onclick={scroll_to_bottom.clone()}>{"↓"}</button>
+            }
             {ai_composer(AiComposer {
                 id: "ai-practice-agent-input", input_ref: NodeRef::default(),
                 compose_testid: "ai-practice-agent-compose",
@@ -276,7 +276,7 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
     html! {
         <AiReviewPanel section_test_id="ai-practice-agent-page" messages_test_id="ai-practice-agent-messages"
             status_test_id="ai-practice-agent-status"
-            messages_ref={scroller}
+            messages_ref={scroller} on_messages_scroll={on_messages_scroll}
             title="AI 解析与追问" status={status} composer={composer} overlay={overlay}>
             if let Some(message) = conversation.error.as_ref() {
                 <p class="text-sm text-error" role="alert">{message.clone()}</p>

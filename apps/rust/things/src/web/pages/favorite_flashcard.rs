@@ -128,10 +128,20 @@ fn favorite_default_target(preview: &FavoritePreview) -> String {
         .unwrap_or_default()
 }
 
-fn favorite_content(value: &FavoritePreview, show_correct_answer: bool) -> Html {
+/// Question-bank fronts embed `hyz-bank-asset:` URLs, while user cards keep
+/// paths relative to their source file; resolve each against its own origin.
+fn favorite_content(
+    value: &FavoritePreview,
+    show_correct_answer: bool,
+    card_source: Option<&str>,
+) -> Html {
+    let front = card_source.map_or_else(
+        || render_question_bank_markdown(&value.front),
+        |source_file| render_markdown(&value.front, source_file),
+    );
     html! {
         <>
-            <div class="study-markdown question-bank-passage">{render_question_bank_markdown(&value.front)}</div>
+            <div class="study-markdown question-bank-passage">{front}</div>
             if show_correct_answer {
                 <section class="rounded-box border border-base-content/15 p-4" aria-label="正确答案">
                     <h3 class="font-semibold">{"正确答案"}</h3>
@@ -173,6 +183,16 @@ fn favorite_card_form(props: &FavoriteCardFormProps) -> Html {
         FavoriteCardFormMode::Create => None,
     };
     let editing = existing.is_some();
+    let card_source = matches!(props.target, FavoriteCardTarget::Card)
+        .then(|| {
+            props
+                .preview
+                .existing
+                .first()
+                .map(|card| card.source_file.clone())
+        })
+        .flatten();
+    let card_source = card_source.as_deref();
     let default_target = favorite_default_target(&props.preview);
     let back = use_state({
         let initial = existing
@@ -745,12 +765,14 @@ fn favorite_card_form(props: &FavoriteCardFormProps) -> Html {
                         </span>
                     </summary>
                     <div class="space-y-3 border-t border-base-content/10 p-4">
-                        <div class="min-w-0" data-testid="favorite-flashcard-front-preview">{favorite_content(&props.preview, props.show_correct_answer)}</div>
+                        <div class="min-w-0" data-testid="favorite-flashcard-front-preview">{favorite_content(&props.preview, props.show_correct_answer, card_source)}</div>
                         <section class="min-w-0">
                             <h4 class="mb-1 text-xs font-semibold text-base-content/60">{"背面"}</h4>
                             <div key={(*back).clone()} class="study-markdown min-w-0" data-testid="favorite-flashcard-back-preview">
                                 if back.trim().is_empty() {
                                     <p class="text-sm text-base-content/50">{"背面预览"}</p>
+                                } else if let Some(source_file) = card_source {
+                                    {render_markdown(&back, source_file)}
                                 } else {
                                     {render_question_bank_markdown(&back)}
                                 }

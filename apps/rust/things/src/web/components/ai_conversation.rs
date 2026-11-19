@@ -61,6 +61,87 @@ pub(crate) fn ai_message_row(props: &AiMessageRowProps) -> Html {
     }
 }
 
+/// Sticky-bottom behavior shared by every AI transcript: keep following new
+/// output while the reader is at the bottom, otherwise surface a jump-to-bottom
+/// button. Returning to a restored review question keeps its saved position.
+#[hook]
+pub(crate) fn use_follow_bottom<K>(
+    scroller: NodeRef,
+    key: K,
+    reset: bool,
+    forward_scroll: Callback<Event>,
+) -> (
+    UseStateHandle<bool>,
+    Callback<Event>,
+    Callback<MouseEvent>,
+    Callback<()>,
+)
+where
+    K: PartialEq + 'static,
+{
+    let follow_bottom = use_mut_ref(|| true);
+    let new_content = use_state(|| false);
+    {
+        let scroller = scroller.clone();
+        let follow_bottom = follow_bottom.clone();
+        let new_content = new_content.clone();
+        use_effect_with(key, move |_| {
+            if let Some(element) = scroller.cast::<web_sys::HtmlElement>() {
+                if reset {
+                    // A new question starts a fresh transcript; resume following it.
+                    *follow_bottom.borrow_mut() = true;
+                    new_content.set(false);
+                    element.set_scroll_top(0);
+                } else if element.has_attribute("data-review-scroll-restoring") {
+                    // Returning to a review question restores its saved position
+                    // after AI history arrives; never override it with chat autoscroll.
+                    *follow_bottom.borrow_mut() = false;
+                    new_content.set(false);
+                } else if *follow_bottom.borrow() {
+                    element.set_scroll_top(element.scroll_height());
+                    new_content.set(false);
+                } else {
+                    new_content.set(true);
+                }
+            }
+            || ()
+        });
+    }
+    let on_scroll = {
+        let scroller = scroller.clone();
+        let follow_bottom = follow_bottom.clone();
+        let new_content = new_content.clone();
+        Callback::from(move |event: Event| {
+            forward_scroll.emit(event);
+            if let Some(element) = scroller.cast::<web_sys::HtmlElement>() {
+                let near_bottom =
+                    element.scroll_height() - element.client_height() - element.scroll_top() <= 48;
+                *follow_bottom.borrow_mut() = near_bottom;
+                if near_bottom {
+                    new_content.set(false);
+                }
+            }
+        })
+    };
+    let scroll_to_bottom = {
+        let scroller = scroller.clone();
+        let follow_bottom = follow_bottom.clone();
+        let new_content = new_content.clone();
+        Callback::from(move |_: MouseEvent| {
+            *follow_bottom.borrow_mut() = true;
+            if let Some(element) = scroller.cast::<web_sys::HtmlElement>() {
+                element.set_scroll_top(element.scroll_height());
+            }
+            new_content.set(false);
+        })
+    };
+    let follow_now = {
+        let follow_bottom = follow_bottom.clone();
+        Callback::from(move |_| *follow_bottom.borrow_mut() = true)
+    };
+    (new_content, on_scroll, scroll_to_bottom, follow_now)
+}
+
 #[derive(Properties, PartialEq)]
 pub(crate) struct AiDeleteDialogProps {
     pub visible: bool,
@@ -560,17 +641,6 @@ pub(crate) fn use_ai_conversation(
     }
 }
 
-/// Tool activity summary shared by the AI practice header and timeline.
-pub(crate) fn tool_status_label(status: &str) -> &'static str {
-    match status {
-        "running" => "调用中",
-        "complete" | "completed" => "完成",
-        "failed" => "失败",
-        "stopped" => "已停止",
-        _ => "已调用",
-    }
-}
-
 #[derive(Properties, PartialEq)]
 pub(crate) struct AiToolActivityProps {
     pub tools: Vec<AiPracticeTool>,
@@ -584,13 +654,13 @@ pub(crate) fn ai_tool_activity(props: &AiToolActivityProps) -> Html {
         Callback::from(move |_: MouseEvent| opened.set(!*opened))
     };
     let status = if props.tools.iter().any(|tool| tool.status == "running") {
-        "调用中"
+        "running"
     } else if props.tools.iter().any(|tool| tool.status == "failed") {
-        "失败"
+        "failed"
     } else if props.tools.iter().all(|tool| tool.status == "stopped") {
-        "已停止"
+        "stopped"
     } else {
-        "完成"
+        "completed"
     };
     let summary = props
         .tools
@@ -608,7 +678,7 @@ pub(crate) fn ai_tool_activity(props: &AiToolActivityProps) -> Html {
             label={format!("工具调用 · {status}")} summary={summary}
             opened={*opened} on_toggle={toggle}>
             {for props.tools.iter().map(|tool| tool_execution_item(
-                &format!("{} · {}", tool.name, tool_status_label(&tool.status)),
+                &format!("{} · {}", tool.name, tool.status),
                 &tool.detail, "", "ai-practice-agent"))}
         </ToolActivity>
     }

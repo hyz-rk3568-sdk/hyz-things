@@ -171,15 +171,12 @@ fn run_activity(props: &RunActivityProps) -> Html {
             }
             "tool_finished" => {
                 if let Some(tool) = tools.iter_mut().rev().find(|tool| tool.0 == id) {
-                    tool.1 = format!(
-                        "{} · {}",
-                        tool.1,
-                        event
-                            .payload
-                            .get("status")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("完成")
-                    );
+                    let status = event
+                        .payload
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("completed");
+                    tool.1 = format!("{} · {}", tool.1, status);
                 }
             }
             _ => (),
@@ -334,11 +331,11 @@ pub(super) fn ai_review_activity(props: &AiReviewActivityProps) -> Html {
         rows.push(html! { <RunActivity key={format!("run-{}", run.run_id)} endpoint={props.endpoint.clone()} scope={props.scope} run={run.clone()} {index} stream={props.stream.clone()}/> });
     }
     html! {
-        <div data-testid="question-bank-ai-activity" aria-label="执行活动" class="space-y-2 text-xs text-base-content/60">
+        <div data-testid="question-bank-ai-activity" aria-label="执行活动" class="space-y-2">
             <div class="space-y-3">{for rows}</div>
-            if *loading { <p role="status">{"正在加载执行记录…"}</p> }
+            if *loading { <p role="status" class="text-xs text-base-content/60">{"正在加载执行记录…"}</p> }
             if let Some(message) = error.as_ref() {
-                <p role="alert" class="text-error">{message.clone()}</p>
+                <p role="alert" class="text-xs text-error">{message.clone()}</p>
                 <button type="button" class="btn btn-ghost btn-xs" onclick={Callback::from({let retry=retry.clone(); move |_| retry.set(retry.wrapping_add(1))})}>{"重试加载执行记录"}</button>
             }
         </div>

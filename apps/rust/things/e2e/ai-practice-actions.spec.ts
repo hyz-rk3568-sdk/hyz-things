@@ -106,10 +106,10 @@ for (const [prefix, mode, endpoint, module] of [
     await page.getByTestId('ai-practice-agent-send').click();
     await expect(page.getByTestId('ai-practice-agent-page')).toContainText('请按方法卡讲解');
     const tools = page.getByTestId('ai-practice-agent-tools').first();
-    await expect(tools).toContainText('工具调用 · 完成');
+    await expect(tools).toContainText('工具调用 · completed');
     await expect(tools).toContainText('rg 卡片');
     await tools.getByRole('button').click();
-    await expect(tools.getByTestId('ai-practice-agent-tool')).toContainText('command · 完成');
+    await expect(tools.getByTestId('ai-practice-agent-tool')).toContainText('command · completed');
     await expect(tools.getByTestId('ai-practice-agent-command')).toHaveText('rg 卡片');
     const finalReply = page.getByTestId('ai-practice-agent-page').locator('div.study-markdown[data-ai-diagram-source="true"]').last();
     await expect(finalReply).toContainText('按关联方法卡解题');
@@ -208,3 +208,68 @@ for (const [prefix, mode, endpoint, module] of [
     await expect(page.getByTestId('calculation-scratchpad-toolbar')).toHaveCount(0);
   });
 }
+
+test('AI practice keeps the reader position and offers jump-to-bottom while streaming', async ({ page, request }) => {
+  await resetHarness(request);
+  let streaming = false;
+  let partial = '';
+  let messages = Array.from({length: 24}, (_, i) => ({
+    role: 'assistant',
+    content: `第 ${i + 1} 段\n\n${'解析内容。'.repeat(120)}`,
+  }));
+  await page.route('**/api/v1/study/ai-practice/favorites', route => route.fulfill({json: []}));
+  await page.route('**/api/v1/study/ai-practice/agent**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/events')) return route.fulfill({status: 204});
+    if (url.pathname.endsWith('/attachments')) return route.fulfill({json: {id: 'attachment-1'}});
+    if (route.request().method() === 'GET') {
+      if (streaming) partial += '新增生成内容。'.repeat(40);
+      return route.fulfill({json: {status: streaming ? 'running' : 'complete', messages, partial, error: null}});
+    }
+    const body = route.request().postDataJSON();
+    if (url.pathname.endsWith('/messages')) {
+      messages = [...messages, {role: 'user', content: body.message}, {role: 'assistant', content: '新的解析。'.repeat(200)}];
+      streaming = true;
+      partial = '正在生成…';
+      return route.fulfill({json: {accepted: true}});
+    }
+    if (url.pathname.endsWith('/stop')) {
+      streaming = false;
+      return route.fulfill({json: {accepted: true}});
+    }
+    return route.fulfill({json: {accepted: true}});
+  });
+  await page.route('**/api/v1/study/logic-judgment/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    let data: unknown = [];
+    if (path.endsWith('/status')) data = {configured:true, eligible_cards:20, preparing_job_id:null};
+    else if (path.endsWith('/user-prompt')) data = {user_prompt:'',customized:false};
+    else if (path.endsWith('/history')) data = [{id:session,correct:1,total:1,answered:1,ended_at_ms:Date.now(),started_at_ms:Date.now(),elapsed_ms:1000,topics:[]}];
+    else if (path.endsWith('/result')) data = {id:session,correct:1,total:1,questions:[{
+      number:1, question:'题目 1', options:['甲','乙','丙','丁'], chosen:0, correct_index:0,
+      explanation:'解析。', skill:'方法', evidence:'材料', card_id:card, card_path:'用户整理/资料分析/增长/cards.md',
+    }]};
+    await route.fulfill({json:data});
+  });
+  await page.goto('/#/study/training');
+  await page.getByTestId('training-mode-logic-judgment').click();
+  await page.getByTestId('logic-history-open').click();
+  await page.getByRole('button',{name:'查看原题与解析',exact:true}).click();
+  await page.getByTestId('ai-practice-agent-tab').click();
+  const log = page.getByTestId('ai-practice-agent-messages');
+  await expect(log).toContainText('第 24 段');
+  await expect.poll(() => log.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop < 2)).toBe(true);
+
+  await log.evaluate(el => { el.scrollTop = 0; });
+  await log.dispatchEvent('scroll');
+  await page.getByTestId('ai-practice-agent-input-field').fill('继续');
+  await page.getByTestId('ai-practice-agent-send').click();
+  await expect(log).toContainText('继续');
+
+  const jump = page.getByTestId('ai-practice-agent-scroll-bottom');
+  await expect(jump).toBeVisible();
+  expect(await log.evaluate(el => el.scrollTop)).toBeLessThan(100);
+  await jump.click();
+  await expect(jump).toHaveCount(0);
+  await expect.poll(() => log.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop < 2)).toBe(true);
+});

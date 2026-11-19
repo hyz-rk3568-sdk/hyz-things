@@ -3,6 +3,8 @@ import { resetHarness } from './fixtures';
 
 const session = '019a31b7-8c42-7c16-a6d1-0c1f0f34c821';
 const card = '019a31b7-8c42-7c16-a6d1-0c1f0f34c822';
+const image = 'c745c885be0f5a7e88c7729a30fa9f4b8269e00d66ae2cdcc7c7d0e11c070d65';
+const sourceFile = '用户整理/数量关系/几何数推与特殊题/错题/cards.md';
 
 test('AI practice reuses the question-bank flashcard editor for the source card', async ({ page, request }) => {
   await resetHarness(request);
@@ -16,7 +18,7 @@ test('AI practice reuses the question-bank flashcard editor for the source card'
     return route.fulfill({json:{
       eligible:false,
       reason:'来源方法卡仅支持修改或删除',
-      front:'基期量公式是什么？',
+      front:`基期量公式是什么？\n\n![配图](../../../../images/${image}.png)`,
       correct_answer:[],
       recommended_target:null,
       allowed_targets:[],
@@ -24,9 +26,9 @@ test('AI practice reuses the question-bank flashcard editor for the source card'
       source_revision:card,
       existing:[{
         card_id:card,
-        deck_path:'用户整理/资料分析/增长率',
-        source_file:'用户整理/资料分析/增长率/cards.md',
-        front:'基期量公式是什么？',
+        deck_path:'用户整理/数量关系/几何数推与特殊题/错题',
+        source_file:sourceFile,
+        front:`基期量公式是什么？\n\n![配图](../../../../images/${image}.png)`,
         back,
         mode:'user_organized',
       }],
@@ -73,6 +75,8 @@ test('AI practice reuses the question-bank flashcard editor for the source card'
   await expect(page.getByTestId('logic-flashcard-pane')).toBeVisible();
   await expect(page.getByTestId('favorite-flashcard-editor')).toBeVisible();
   await expect(page.getByTestId('favorite-question-answer')).toHaveCount(0);
+  const previewImage = page.getByTestId('favorite-flashcard-front-preview').locator('img');
+  await expect(previewImage).toHaveAttribute('src', `/api/v1/study/assets/images/${image}.png`);
   const editor = page.getByTestId('favorite-flashcard-editor-back');
   await expect(editor).toHaveValue('旧背面');
 

@@ -93,8 +93,6 @@ pub(crate) fn question_ai_review(props: &QuestionAiReviewProps) -> Html {
     let retry_uploading = use_state(|| false);
     let pending_message = use_state(|| None::<String>);
     let messages_ref = props.question_scroll.clone();
-    let follow_bottom = use_mut_ref(|| true);
-    let new_content = use_state(|| false);
     let start_images = use_state(Vec::<PendingImage>::new);
     let follow_images = use_state(Vec::<PendingImage>::new);
     let uploading_start = use_state(|| false);
@@ -272,61 +270,16 @@ pub(crate) fn question_ai_review(props: &QuestionAiReviewProps) -> Html {
             || ()
         });
     }
-    {
-        let messages_ref = messages_ref.clone();
-        let follow_bottom = follow_bottom.clone();
-        let new_content = new_content.clone();
-        let key = (
+    let (new_content, on_messages_scroll, scroll_to_bottom, follow_now) = use_follow_bottom(
+        messages_ref.clone(),
+        (
             (*state).clone(),
             (*pending_message).clone(),
             (*stream).clone(),
-        );
-        use_effect_with(key, move |_| {
-            if let Some(element) = messages_ref.cast::<HtmlElement>() {
-                if element.has_attribute("data-review-scroll-restoring") {
-                    // Returning to a review question restores its saved position
-                    // after AI history arrives; never override it with chat autoscroll.
-                    *follow_bottom.borrow_mut() = false;
-                    new_content.set(false);
-                } else if *follow_bottom.borrow() {
-                    element.set_scroll_top(element.scroll_height());
-                    new_content.set(false);
-                } else {
-                    new_content.set(true);
-                }
-            }
-            || ()
-        });
-    }
-    let on_messages_scroll = {
-        let messages_ref = messages_ref.clone();
-        let follow_bottom = follow_bottom.clone();
-        let new_content = new_content.clone();
-        let on_question_scroll = props.on_question_scroll.clone();
-        Callback::from(move |event: Event| {
-            on_question_scroll.emit(event);
-            if let Some(element) = messages_ref.cast::<HtmlElement>() {
-                let near_bottom =
-                    element.scroll_height() - element.client_height() - element.scroll_top() <= 48;
-                *follow_bottom.borrow_mut() = near_bottom;
-                if near_bottom {
-                    new_content.set(false);
-                }
-            }
-        })
-    };
-    let scroll_to_bottom = {
-        let messages_ref = messages_ref.clone();
-        let follow_bottom = follow_bottom.clone();
-        let new_content = new_content.clone();
-        Callback::from(move |_: MouseEvent| {
-            *follow_bottom.borrow_mut() = true;
-            if let Some(element) = messages_ref.cast::<HtmlElement>() {
-                element.set_scroll_top(element.scroll_height());
-            }
-            new_content.set(false);
-        })
-    };
+        ),
+        false,
+        props.on_question_scroll.clone(),
+    );
     let start_review = {
         let state = state.clone();
         let request_id = request_id.clone();
@@ -512,7 +465,7 @@ pub(crate) fn question_ai_review(props: &QuestionAiReviewProps) -> Html {
         let current_state = state.clone();
         let stream = stream.clone();
         let pending_message = pending_message.clone();
-        let follow_bottom = follow_bottom.clone();
+        let follow_now = follow_now.clone();
         let follow_key = follow_key.clone();
         let endpoint = ai_scope_url(&endpoint, "/messages", scope, None);
         let csrf = props.csrf.clone();
@@ -575,7 +528,7 @@ pub(crate) fn question_ai_review(props: &QuestionAiReviewProps) -> Html {
             request_error.set(None);
             submitting.set(true);
             failure.set(None);
-            *follow_bottom.borrow_mut() = true;
+            follow_now.emit(());
             pending_message.set(Some(if message.is_empty() {
                 "图片追问".into()
             } else {
