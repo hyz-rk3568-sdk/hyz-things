@@ -315,11 +315,13 @@ pub(super) fn ai_review_activity(props: &AiReviewActivityProps) -> Html {
             rows.push(html! { <RunActivity key={format!("run-{}", run.run_id)} endpoint={props.endpoint.clone()} scope={props.scope} run={run.clone()} {index} stream={props.stream.clone()}/> });
         }
         rows.push(html! {
-            <div key={format!("message-{}-{message_index}", message.id)} class={if message.role == "user" {"rounded-xl bg-primary/10 p-3"} else {"py-2"}} data-testid="question-bank-ai-message">
-                <div class="mb-2 text-xs font-semibold text-base-content/60">{if message.role == "user" {"你的追问"} else {"AI 解析"}}</div>
-                if message.role == "assistant" { <AiReply content={message.content.clone()}/> }
-                else { <div class="study-markdown text-base leading-7">{render_question_bank_user_markdown(&message.content)}</div> }
-            </div>
+            <AiMessageRow key={format!("message-{}-{message_index}", message.id)}
+                assistant={message.role != "user"} test_id="question-bank-ai-message"
+                content={if message.role == "assistant" {
+                    html! { <AiReply content={message.content.clone()}/> }
+                } else {
+                    html! { <div class="study-markdown text-base leading-7">{render_question_bank_user_markdown(&message.content)}</div> }
+                }}/>
         });
     }
     for (index, run) in all.iter().enumerate().filter(|(_, run)| {

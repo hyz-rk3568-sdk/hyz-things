@@ -31,6 +31,8 @@ struct AnalysisPanesProps {
     header_actions: Html,
     #[prop_or_default]
     ai_page: Option<Html>,
+    #[prop_or_default]
+    flashcard_page: Option<Html>,
 }
 
 // Match the material's `leading-8` (2rem = 32 CSS px) so each click
@@ -45,6 +47,10 @@ fn analysis_panes(props: &AnalysisPanesProps) -> Html {
     let refresh_scroll_edges = scroll.refresh;
     let on_scroll = scroll.on_scroll;
     let scratchpad_open = use_context::<bool>().unwrap_or(false);
+    let page = props
+        .flashcard_page
+        .clone()
+        .or_else(|| props.ai_page.clone());
     {
         let refresh_scroll_edges = refresh_scroll_edges.clone();
         use_effect_with(
@@ -85,7 +91,7 @@ fn analysis_panes(props: &AnalysisPanesProps) -> Html {
                             if !scratchpad_open {
                                 {props.header_actions.clone()}
                             }
-                            if scratchpad_open && props.ai_page.is_none() {
+                            if scratchpad_open && page.is_none() {
                                 <div class="flex gap-1" role="group" aria-label="题目滚动">
                                     <MaterialScrollButton passage={question_scroll.clone()} up={true} disabled={!question_edges.can_scroll_up} question_index={props.question_index} target="题目" />
                                     <MaterialScrollButton passage={question_scroll.clone()} up={false} disabled={!question_edges.can_scroll_down} question_index={props.question_index} target="题目" />
@@ -93,9 +99,9 @@ fn analysis_panes(props: &AnalysisPanesProps) -> Html {
                             }
                         </div>}}/>
                     <article ref={question_scroll} onscroll={on_scroll}
-                        class={classes!("min-h-0", "flex-1", "touch-pan-y", if props.ai_page.is_some() {"flex flex-col overflow-hidden"} else {"overflow-y-auto overscroll-contain"})}
+                        class={classes!("min-h-0", "flex-1", "touch-pan-y", if page.is_some() {"flex flex-col overflow-hidden"} else {"overflow-y-auto overscroll-contain"})}
                         data-testid="analysis-question" data-ink-pane="answer">
-                        {props.ai_page.clone().unwrap_or_else(|| props.question.clone())}
+                        {page.unwrap_or_else(|| props.question.clone())}
                     </article>
                 </section>
             }}
@@ -216,7 +222,13 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
         session_id: score.id.clone(),
         question: (*current).min(score.questions.len().saturating_sub(1)),
     });
-    let practice = use_ai_practice_review(practice_id, props.csrf.clone());
+    let practice_card_id = result.as_ref().as_ref().and_then(|score| {
+        score
+            .questions
+            .get((*current).min(score.questions.len().saturating_sub(1)))
+            .and_then(|question| question.card_id.clone())
+    });
+    let practice = use_ai_practice_review(practice_id, practice_card_id, props.csrf.clone());
     let busy = use_state(|| false);
     let preparing = use_state(|| false);
     let ready_id = use_state(|| None::<String>);
@@ -235,7 +247,17 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
     let opened_card = use_state(|| None::<String>);
     {
         let selected_id = (*opened_card).clone();
-        use_effect_with(selected_id, move |_| {
+        // The source-card preview resolves after the first paint. Re-hydrate so
+        // its state update cannot replace already rendered KaTeX in the review.
+        let flashcard_state = (
+            *practice.flashcard_open,
+            practice
+                .flashcard
+                .as_ref()
+                .map(|preview| preview.existing.first().map(|card| card.back.clone())),
+            practice.flashcard_error.clone(),
+        );
+        use_effect_with((selected_id, flashcard_state), move |_| {
             hydrate_math();
             || ()
         });
@@ -972,9 +994,6 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                     <div class="study-markdown mt-2 whitespace-pre-wrap text-base leading-7 text-base-content/75" data-testid="analysis-explanation">
                         {render_markdown(&q.explanation, "")}
                     </div>
-                    <RelatedMethodCard key={format!("analysis-{}-{index}", score.id)}
-                        card_id={q.card_id.clone()}
-                        test_id="analysis-related-card" />
                     <details class="mt-3 text-xs">
                         <summary class="cursor-pointer">{"查看原始数据证据"}</summary>
                         <p class="mt-2 whitespace-pre-wrap text-sm leading-6">{q.evidence.clone()}</p>
@@ -1040,11 +1059,27 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
         let answer_actions = html! {
             <AiPracticeHeaderControls review={practice.clone()}/>
         };
-        let ai_page = practice.active.then(|| {
+        let ai_page = practice.conversation.active.then(|| {
             html! {
                 <AiPracticeAgentPage review={practice.clone()}/>
             }
         });
+        let flashcard_page = if *practice.flashcard_open {
+            practice.flashcard.as_ref().map(|preview| {
+                html! {
+                    <div class="min-h-0 flex-1 overflow-y-auto p-3" data-testid="analysis-flashcard-pane">
+                        <FavoriteFlashcardWorkspace
+                            target={FavoriteCardTarget::Card}
+                            preview={preview.clone()} csrf={practice.conversation.csrf.clone()}
+                            show_correct_answer={false}
+                            on_changed={practice.on_flashcard_changed.clone()}
+                            on_close={practice.on_flashcard_close.clone()}/>
+                    </div>
+                }
+            })
+        } else {
+            None
+        };
         return html! {
             <TrainingDetailLayout root_class={classes!(TRAINING_WORKSPACE_ROOT, "z-[70]")} test_id="analysis-result" view={Some("review")}
                 leading={html! {
@@ -1076,7 +1111,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                     <InkOverlay question_index={index} persist_key={format!("{}-workspace-{}",review_id,index)} responsive={true} scroll_linked={true}><TrainingSwipeSurface current={current.clone()} total={score.questions.len()}>
                         <AnalysisPanes material={score.materials[group_index].clone()} question={review_question} question_index={index}
                             right_title={format!("第 {}/{} 题 · 材料 {}/{}", index+1, score.questions.len(), group_index+1, score.materials.len())}
-                            header_actions={answer_actions} ai_page={ai_page}/>
+                            header_actions={answer_actions} ai_page={ai_page} flashcard_page={flashcard_page}/>
                     </TrainingSwipeSurface></InkOverlay>
                 }}
                 navigation={analysis_navigation(current.clone(),index,&marks,true)}

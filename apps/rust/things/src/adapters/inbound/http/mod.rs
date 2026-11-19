@@ -1234,6 +1234,18 @@ fn app_with_assets(
             "/api/v1/study/cards/{id}/current",
             on(MethodFilter::GET, flashcards::current_card),
         )
+        // AI practice reviews carry the source card UUID and no question UUID,
+        // so the shared flashcard editor edits/deletes that exact card.
+        .route(
+            "/api/v1/study/cards/{id}/flashcard-preview",
+            on(MethodFilter::GET, favorite_flashcards::preview_card),
+        )
+        .route(
+            "/api/v1/study/cards/{id}",
+            on(MethodFilter::PUT, favorite_flashcards::update_card)
+                .on(MethodFilter::DELETE, favorite_flashcards::delete_card)
+                .layer(DefaultBodyLimit::max(40 * 1024)),
+        )
         .route(
             "/api/v1/study/decks",
             on(MethodFilter::GET, flashcards::decks),
@@ -3090,6 +3102,15 @@ fn is_post_path(path: &str) -> bool {
         || is_question_bank_practice_post_path(path)
         || is_shenlun_ocr_post_path(path)
 }
+/// AI practice edits/deletes one exact source card by UUID. Keep it out of
+/// the generic API fallback so arbitrary paths stay 405.
+fn is_study_source_card_path(path: &str) -> bool {
+    let Some(id) = path.strip_prefix("/api/v1/study/cards/") else {
+        return false;
+    };
+    !id.contains('/') && uuid::Uuid::parse_str(id).is_ok()
+}
+
 fn is_shenlun_ocr_post_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     parts.len() == 8
@@ -3211,8 +3232,10 @@ async fn security_headers(request: Request, next: Next) -> Response {
         || request.method() == Method::DELETE
             && (is_question_bank_ai_path(path, false)
                 || is_question_bank_flashcard_card_path(path)
+                || is_study_source_card_path(path)
                 || path == "/api/v1/study/ai-practice/agent")
-        || request.method() == Method::PUT && is_question_bank_flashcard_card_path(path);
+        || request.method() == Method::PUT
+            && (is_question_bank_flashcard_card_path(path) || is_study_source_card_path(path));
     let reject_api_method = !allowed && path.starts_with("/api/");
     let mut response = if reject_api_method {
         method_not_allowed_json()
@@ -3698,6 +3721,16 @@ mod tests {
         assert!(is_post_path("/api/v1/study/plan"));
         assert!(!is_post_path("/api/v1/study/plan/forecast"));
         assert!(!is_post_path("/api/v1/study/plan/extra"));
+        assert!(is_study_source_card_path(
+            "/api/v1/study/cards/550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(!is_study_source_card_path(
+            "/api/v1/study/cards/550e8400-e29b-41d4-a716-446655440000/current"
+        ));
+        assert!(!is_study_source_card_path(
+            "/api/v1/study/cards/550e8400-e29b-41d4-a716-446655440000/extra"
+        ));
+        assert!(!is_study_source_card_path("/api/v1/study/cards/not-a-uuid"));
         assert!(is_post_path("/api/v1/auth/login"));
         assert!(is_post_path("/api/v1/auth/logout"));
         assert!(is_post_path("/api/v1/auth/password"));

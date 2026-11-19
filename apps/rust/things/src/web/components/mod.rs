@@ -1,6 +1,7 @@
 use super::*;
 
 mod ai_composer;
+mod ai_conversation;
 mod ai_reply;
 mod ai_review_panel;
 mod app_shell;
@@ -20,6 +21,7 @@ mod tool_activity;
 mod tool_execution;
 
 pub(crate) use ai_composer::*;
+pub(crate) use ai_conversation::*;
 pub(crate) use ai_reply::*;
 pub(crate) use ai_review_panel::*;
 pub(crate) use app_shell::*;

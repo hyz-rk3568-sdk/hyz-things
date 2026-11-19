@@ -1,74 +1,43 @@
 use super::*;
-use gloo_timers::callback::Interval;
-use hyz_things::domain::ai_practice::{
-    AiPracticeAgentState, AiPracticeMessage, AiPracticeModule, AiPracticeQuestionId, AiPracticeTool,
-};
+use hyz_things::domain::ai_practice::{AiPracticeModule, AiPracticeQuestionId, AiPracticeTool};
 use std::{cell::Cell, rc::Rc};
 
 const FAVORITES: &str = "/api/v1/study/ai-practice/favorites";
-const AGENT: &str = "/api/v1/study/ai-practice/agent";
-
-fn module_key(module: AiPracticeModule) -> &'static str {
-    match module {
-        AiPracticeModule::DataAnalysis => "data_analysis",
-        AiPracticeModule::LogicJudgment => "logic_judgment",
-        AiPracticeModule::QuantitativeRelations => "quantitative_relations",
-    }
-}
 
 /// One state instance drives the favorite marker and the AI 解析与追问 tab in
-/// both pane headers, so the two copies can never disagree.
+/// both pane headers, so the two copies can never disagree. The conversation
+/// itself lives in the shared `use_ai_conversation` transport.
 #[derive(Clone, PartialEq)]
 pub(crate) struct AiPracticeReview {
+    pub conversation: AiConversation,
     pub favorite: Option<bool>,
     pub favorite_busy: bool,
-    pub active: bool,
-    pub status: String,
-    pub messages: Vec<AiPracticeMessage>,
-    pub partial: String,
     pub favorite_error: Option<String>,
-    pub agent_error: Option<String>,
-    pub busy: bool,
-    pub draft: String,
-    pub csrf: String,
-    pub attachments_endpoint: String,
-    pub delete_endpoint: String,
-    pub can_delete: bool,
-    pub delete_open: bool,
-    pub deleting: bool,
-    pub delete_error: Option<String>,
-    pub attachments: UseStateHandle<Vec<PendingImage>>,
-    pub uploading: UseStateHandle<bool>,
+    /// The source method card behind this generated question. Edit/delete only:
+    /// AI practice has no question UUID to create a second card from.
+    pub flashcard: Option<FavoritePreview>,
+    pub flashcard_error: Option<String>,
+    pub flashcard_open: UseStateHandle<bool>,
     pub on_favorite: Callback<MouseEvent>,
-    pub on_ai: Callback<MouseEvent>,
-    pub on_original: Callback<MouseEvent>,
-    pub on_input: Callback<InputEvent>,
-    pub on_send: Callback<MouseEvent>,
-    pub on_stop: Callback<MouseEvent>,
-    pub on_keydown: Callback<KeyboardEvent>,
-    pub on_deleted: Callback<()>,
-    pub on_request_delete: Callback<MouseEvent>,
-    pub on_cancel_delete: Callback<MouseEvent>,
-    pub on_confirm_delete: Callback<MouseEvent>,
+    pub on_flashcard: Callback<MouseEvent>,
+    pub on_flashcard_close: Callback<()>,
+    pub on_flashcard_changed: Callback<()>,
 }
 
 #[hook]
 pub(crate) fn use_ai_practice_review(
     id: Option<AiPracticeQuestionId>,
+    card_id: Option<String>,
     csrf: String,
 ) -> AiPracticeReview {
+    let conversation = use_ai_conversation(id.clone(), csrf.clone());
     let favorite = use_state(|| None::<bool>);
     let favorite_busy = use_state(|| false);
     let favorite_error = use_state(|| None::<String>);
-    let active = use_state(|| false);
-    let agent = use_state(|| None::<AiPracticeAgentState>);
-    let agent_error = use_state(|| None::<String>);
-    let agent_busy = use_state(|| false);
-    let draft = use_state(String::new);
-    let attachments = use_state(Vec::<PendingImage>::new);
-    let uploading = use_state(|| false);
-    let revision = use_state(|| 0_u64);
-    let stream_connected = use_state(|| false);
+    let flashcard = use_state(|| None::<FavoritePreview>);
+    let flashcard_error = use_state(|| None::<String>);
+    let flashcard_open = use_state(|| false);
+    let flashcard_revision = use_state(|| 0_u64);
     {
         let favorite = favorite.clone();
         let favorite_error = favorite_error.clone();
@@ -90,139 +59,36 @@ pub(crate) fn use_ai_practice_review(
         });
     }
     {
-        let agent = agent.clone();
-        let agent_error = agent_error.clone();
-        let draft = draft.clone();
-        let attachments = attachments.clone();
-        let uploading = uploading.clone();
-        use_effect_with(id.clone(), move |_| {
-            agent.set(None);
-            agent_error.set(None);
-            draft.set(String::new());
-            attachments.set(Vec::new());
-            uploading.set(false);
-            || ()
-        });
-    }
-    let endpoint = id.as_ref().map(|id| {
-        format!(
-            "{AGENT}?module={}&session_id={}&question={}",
-            module_key(id.module),
-            id.session_id,
-            id.question
-        )
-    });
-    let attachments_endpoint = id.as_ref().map(|id| {
-        format!(
-            "{AGENT}/attachments?module={}&session_id={}&question={}",
-            module_key(id.module),
-            id.session_id,
-            id.question
-        )
-    });
-    let events_endpoint = id.as_ref().map(|id| {
-        format!(
-            "{AGENT}/events?module={}&session_id={}&question={}",
-            module_key(id.module),
-            id.session_id,
-            id.question
-        )
-    });
-    {
-        let agent = agent.clone();
-        let agent_error = agent_error.clone();
-        let connected = stream_connected.clone();
+        let flashcard = flashcard.clone();
+        let flashcard_error = flashcard_error.clone();
+        let flashcard_open = flashcard_open.clone();
         use_effect_with(
-            (id.clone(), events_endpoint.clone(), *active),
-            move |(_, endpoint, active)| {
+            (card_id.clone(), *flashcard_revision),
+            move |(card_id, _)| {
+                flashcard.set(None);
+                flashcard_error.set(None);
+                flashcard_open.set(false);
                 let alive = Rc::new(Cell::new(true));
-                connected.set(false);
-                let source = if *active {
-                    endpoint.as_ref().and_then(|endpoint| {
-                        web_sys::EventSource::new(endpoint).ok().map(|stream| {
-                            let onmessage = {
-                                let agent = agent.clone();
-                                let agent_error = agent_error.clone();
-                                let connected = connected.clone();
-                                let alive = alive.clone();
-                                Closure::wrap(Box::new(move |event: web_sys::MessageEvent| {
-                                    let Some(data) = event.data().as_string() else {
-                                        return;
-                                    };
-                                    let Ok(value) =
-                                        serde_json::from_str::<AiPracticeAgentState>(&data)
-                                    else {
-                                        return;
-                                    };
-                                    if !alive.get() {
-                                        return;
-                                    }
-                                    connected.set(true);
-                                    agent_error.set(None);
-                                    agent.set(Some(value));
-                                })
-                                    as Box<dyn FnMut(_)>)
-                            };
-                            stream.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
-                            let onerror = {
-                                let connected = connected.clone();
-                                Closure::wrap(Box::new(move |_: Event| connected.set(false))
-                                    as Box<dyn FnMut(_)>)
-                            };
-                            stream.set_onerror(Some(onerror.as_ref().unchecked_ref()));
-                            (stream, onmessage, onerror)
-                        })
-                    })
-                } else {
-                    None
-                };
-                move || {
-                    alive.set(false);
-                    if let Some((stream, _, _)) = source {
-                        stream.close();
-                    }
-                }
-            },
-        );
-    }
-    let polling = !*stream_connected
-        && agent
-            .as_ref()
-            .as_ref()
-            .is_none_or(|state| state.status == "running");
-    {
-        let agent = agent.clone();
-        let agent_error = agent_error.clone();
-        let revision = revision.clone();
-        use_effect_with(
-            (id.clone(), *revision, endpoint.clone(), *active, polling),
-            move |(_, _, endpoint, active, polling)| {
-                let alive = Rc::new(Cell::new(true));
-                let timer = if *active && endpoint.is_some() {
-                    if let Some(endpoint) = endpoint.clone() {
-                        let alive_request = alive.clone();
-                        let agent = agent.clone();
-                        let agent_error = agent_error.clone();
-                        spawn_local(async move {
-                            match fetch_json::<AiPracticeAgentState>(&endpoint, "AI 解析").await {
-                                Ok(value) if alive_request.get() => agent.set(Some(value)),
-                                Err(message) if alive_request.get() => {
-                                    agent_error.set(Some(message))
-                                }
-                                _ => {}
+                if let Some(card_id) = card_id.clone() {
+                    let pending = alive.clone();
+                    let flashcard = flashcard.clone();
+                    let flashcard_error = flashcard_error.clone();
+                    spawn_local(async move {
+                        match fetch_json::<FavoritePreview>(
+                            &format!("/api/v1/study/cards/{card_id}/flashcard-preview"),
+                            "闪卡",
+                        )
+                        .await
+                        {
+                            Ok(preview) if pending.get() => flashcard.set(Some(preview)),
+                            Err(_) if pending.get() => {
+                                flashcard_error.set(Some("来源方法卡已不可用".into()));
                             }
-                        });
-                    }
-                    (*polling).then(|| {
-                        Interval::new(1000, move || revision.set(revision.wrapping_add(1)))
-                    })
-                } else {
-                    None
-                };
-                move || {
-                    alive.set(false);
-                    drop(timer);
+                            _ => {}
+                        }
+                    });
                 }
+                move || alive.set(false)
             },
         );
     }
@@ -255,255 +121,30 @@ pub(crate) fn use_ai_practice_review(
             });
         })
     };
-    let show_ai = {
-        let active = active.clone();
-        let revision = revision.clone();
-        let available = id.is_some();
-        Callback::from(move |_| {
-            if !available || *active {
-                return;
-            }
-            active.set(true);
-            revision.set(revision.wrapping_add(1));
-        })
+    let on_flashcard = {
+        let flashcard_open = flashcard_open.clone();
+        Callback::from(move |_: MouseEvent| flashcard_open.set(true))
     };
-    let show_original = {
-        let active = active.clone();
-        Callback::from(move |_| active.set(false))
+    let on_flashcard_close = {
+        let flashcard_open = flashcard_open.clone();
+        Callback::from(move |_| flashcard_open.set(false))
     };
-    let send = {
-        let id = id.clone();
-        let csrf = csrf.clone();
-        let busy = agent_busy.clone();
-        let agent_error = agent_error.clone();
-        let revision = revision.clone();
-        let draft = draft.clone();
-        let attachments = attachments.clone();
-        Callback::from(move |_: ()| {
-            let Some(id) = id.clone() else {
-                return;
-            };
-            if *busy {
-                return;
-            }
-            let images = attachments
-                .iter()
-                .map(|image| image.id.clone())
-                .collect::<Vec<_>>();
-            let message = {
-                let text = draft.trim().to_owned();
-                if text.is_empty() {
-                    if images.is_empty() {
-                        "请解答本题".to_owned()
-                    } else {
-                        "请解析图片并说明思路".to_owned()
-                    }
-                } else {
-                    text
-                }
-            };
-            busy.set(true);
-            agent_error.set(None);
-            let busy = busy.clone();
-            let agent_error = agent_error.clone();
-            let revision = revision.clone();
-            let draft = draft.clone();
-            let attachments = attachments.clone();
-            let csrf = csrf.clone();
-            spawn_local(async move {
-                match post_json(
-                    &format!("{AGENT}/messages"),
-                    &csrf,
-                    &serde_json::json!({"id":id,"message":message,"attachments":images}),
-                    "AI 解析",
-                )
-                .await
-                {
-                    Ok(_) => {
-                        draft.set(String::new());
-                        attachments.set(Vec::new());
-                        revision.set(revision.wrapping_add(1));
-                    }
-                    Err(message) => agent_error.set(Some(message)),
-                }
-                busy.set(false);
-            });
-        })
+    let on_flashcard_changed = {
+        let revision = flashcard_revision.clone();
+        Callback::from(move |_| revision.set(*revision + 1))
     };
-    let on_send = {
-        let send = send.clone();
-        Callback::from(move |_: MouseEvent| send.emit(()))
-    };
-    let on_stop = {
-        let id = id.clone();
-        let csrf = csrf.clone();
-        let busy = agent_busy.clone();
-        let agent_error = agent_error.clone();
-        let revision = revision.clone();
-        Callback::from(move |_: MouseEvent| {
-            let Some(id) = id.clone() else {
-                return;
-            };
-            if *busy {
-                return;
-            }
-            busy.set(true);
-            let busy = busy.clone();
-            let agent_error = agent_error.clone();
-            let revision = revision.clone();
-            let csrf = csrf.clone();
-            spawn_local(async move {
-                if let Err(message) = post_json(
-                    &format!("{AGENT}/stop"),
-                    &csrf,
-                    &serde_json::json!({"id":id}),
-                    "停止生成",
-                )
-                .await
-                {
-                    agent_error.set(Some(message));
-                }
-                revision.set(revision.wrapping_add(1));
-                busy.set(false);
-            });
-        })
-    };
-    let on_input = {
-        let draft = draft.clone();
-        Callback::from(move |event: InputEvent| {
-            let input: web_sys::HtmlTextAreaElement = event.target_unchecked_into();
-            draft.set(input.value());
-        })
-    };
-    let on_keydown = {
-        let send = send.clone();
-        let busy = agent_busy.clone();
-        let draft = draft.clone();
-        let running = agent
-            .as_ref()
-            .as_ref()
-            .is_some_and(|state| state.status == "running");
-        Callback::from(move |event: KeyboardEvent| {
-            if event.key() != "Enter" || event.shift_key() {
-                return;
-            }
-            event.prevent_default();
-            if *busy || running || draft.trim().is_empty() {
-                return;
-            }
-            send.emit(());
-        })
-    };
-    let on_deleted = {
-        let agent = agent.clone();
-        let agent_error = agent_error.clone();
-        let draft = draft.clone();
-        let attachments = attachments.clone();
-        let revision = revision.clone();
-        Callback::from(move |_| {
-            agent.set(None);
-            agent_error.set(None);
-            draft.set(String::new());
-            attachments.set(Vec::new());
-            revision.set(revision.wrapping_add(1));
-        })
-    };
-    let delete_open = use_state(|| false);
-    let deleting = use_state(|| false);
-    let delete_error = use_state(|| None::<String>);
-    let on_request_delete = {
-        let delete_open = delete_open.clone();
-        let delete_error = delete_error.clone();
-        Callback::from(move |_: MouseEvent| {
-            delete_error.set(None);
-            delete_open.set(true);
-        })
-    };
-    let on_cancel_delete = {
-        let delete_open = delete_open.clone();
-        let delete_error = delete_error.clone();
-        Callback::from(move |_: MouseEvent| {
-            delete_open.set(false);
-            delete_error.set(None);
-        })
-    };
-    let on_confirm_delete = {
-        let endpoint = endpoint.clone().unwrap_or_default();
-        let csrf = csrf.clone();
-        let on_deleted = on_deleted.clone();
-        let delete_open = delete_open.clone();
-        let deleting = deleting.clone();
-        let delete_error = delete_error.clone();
-        Callback::from(move |_: MouseEvent| {
-            if *deleting || endpoint.is_empty() {
-                return;
-            }
-            deleting.set(true);
-            delete_error.set(None);
-            let endpoint = endpoint.clone();
-            let csrf = csrf.clone();
-            let on_deleted = on_deleted.clone();
-            let delete_open = delete_open.clone();
-            let deleting = deleting.clone();
-            let delete_error = delete_error.clone();
-            spawn_local(async move {
-                match delete_json_response::<serde_json::Value>(&endpoint, &csrf, "AI 会话").await
-                {
-                    Ok(_) => {
-                        delete_open.set(false);
-                        on_deleted.emit(());
-                    }
-                    Err(message) => delete_error.set(Some(message)),
-                }
-                deleting.set(false);
-            });
-        })
-    };
-    let state = (*agent).as_ref();
-    let status = state.map(|state| state.status.clone()).unwrap_or_else(|| {
-        if *active {
-            "loading".to_owned()
-        } else {
-            "idle".to_owned()
-        }
-    });
-    let messages = state
-        .map(|state| state.messages.clone())
-        .unwrap_or_default();
-    let can_delete = !messages.is_empty() && status != "running";
     AiPracticeReview {
+        conversation,
         favorite: *favorite,
         favorite_busy: *favorite_busy,
-        active: *active,
-        status,
-        messages,
-        partial: state.map(|state| state.partial.clone()).unwrap_or_default(),
         favorite_error: (*favorite_error).clone(),
-        agent_error: (*agent_error)
-            .clone()
-            .or_else(|| state.and_then(|state| state.error.clone())),
-        busy: *agent_busy,
-        draft: (*draft).clone(),
-        csrf,
-        attachments_endpoint: attachments_endpoint.unwrap_or_default(),
-        delete_endpoint: endpoint.clone().unwrap_or_default(),
-        can_delete,
-        delete_open: *delete_open,
-        deleting: *deleting,
-        delete_error: (*delete_error).clone(),
-        attachments,
-        uploading,
+        flashcard: (*flashcard).clone(),
+        flashcard_error: (*flashcard_error).clone(),
+        flashcard_open,
         on_favorite: toggle_favorite,
-        on_ai: show_ai,
-        on_original: show_original,
-        on_input,
-        on_send,
-        on_stop,
-        on_keydown,
-        on_deleted,
-        on_request_delete,
-        on_cancel_delete,
-        on_confirm_delete,
+        on_flashcard,
+        on_flashcard_close,
+        on_flashcard_changed,
     }
 }
 
@@ -515,6 +156,7 @@ pub(crate) struct AiPracticeHeaderControlsProps {
 #[function_component(AiPracticeHeaderControls)]
 pub(crate) fn ai_practice_header_controls(props: &AiPracticeHeaderControlsProps) -> Html {
     let review = &props.review;
+    let conversation = &review.conversation;
     let favorite_label = if review.favorite == Some(true) {
         "取消收藏"
     } else {
@@ -525,15 +167,16 @@ pub(crate) fn ai_practice_header_controls(props: &AiPracticeHeaderControlsProps)
                 <QuestionHeaderActions favorite={review.favorite} favorite_busy={review.favorite_busy}
                     favorite_label={favorite_label} favorite_test_id="ai-practice-favorite"
                     on_favorite={review.on_favorite.clone()}
-                    flashcard_count={None::<usize>} flashcard_can_create={false}
+                    flashcard_count={review.flashcard.as_ref().map(|preview| preview.existing.len())}
+                    flashcard_can_create={false}
                     flashcard_create_test_id="ai-practice-flashcard-create" flashcard_manage_test_id="ai-practice-flashcard-manage"
-                    on_flashcard={Callback::noop()}/>
-                <QuestionAiModeTabs active={review.active}
+                    on_flashcard={review.on_flashcard.clone()}/>
+                <QuestionAiModeTabs active={conversation.active}
                     original_test_id="ai-practice-answer-tab" ai_test_id="ai-practice-agent-tab"
                     original_label="答案与解析" ai_label="AI 解析与追问"
-                    original={review.on_original.clone()} ai={review.on_ai.clone()}/>
-                <QuestionAiMoreMenu can_delete={review.can_delete} delete={review.on_request_delete.clone()}
-                    reset_key={review.status.clone()}
+                    original={conversation.on_original.clone()} ai={conversation.on_ai.clone()}/>
+                <QuestionAiMoreMenu can_delete={conversation.can_delete} delete={conversation.on_request_delete.clone()}
+                    reset_key={conversation.status.clone()}
                     button_test_id="ai-practice-agent-more" delete_test_id="ai-practice-agent-delete"
                     button_label="更多 AI 操作" delete_label="删除 AI 会话"/>
                 if let Some(message) = review.favorite_error.as_ref() {
@@ -550,25 +193,18 @@ pub(crate) struct AiPracticeAgentPageProps {
 
 #[function_component(AiPracticeAgentPage)]
 pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
-    let review = &props.review;
-    let running = review.status == "running";
-    let has_messages = !review.messages.is_empty();
-    let status = match review.status.as_str() {
-        "running" => "正在生成",
-        "complete" => "已完成",
-        "stopped" => "已停止",
-        "failed" => "生成失败",
-        "loading" => "正在加载",
-        _ => "未生成",
-    };
+    let conversation = &props.review.conversation;
+    let running = conversation.status == "running";
+    let has_messages = !conversation.messages.is_empty();
+    let status = ai_conversation_status_label(Some(conversation.status.as_str()), running);
     let scroller = use_node_ref();
     {
         let scroller = scroller.clone();
         use_effect_with(
             (
-                review.messages.len(),
-                review.partial.len(),
-                review.status.clone(),
+                conversation.messages.len(),
+                conversation.partial.len(),
+                conversation.status.clone(),
             ),
             move |_| {
                 if let Some(element) = scroller.cast::<web_sys::HtmlElement>() {
@@ -578,8 +214,10 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
             },
         );
     }
-    let can_send = !review.busy
-        && (!has_messages || !review.draft.trim().is_empty() || !review.attachments.is_empty());
+    let can_send = !conversation.busy
+        && (!has_messages
+            || !conversation.draft.trim().is_empty()
+            || !conversation.attachments.is_empty());
     let placeholder = if has_messages {
         "输入消息…"
     } else {
@@ -592,40 +230,26 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
                 compose_testid: "ai-practice-agent-compose",
                 input_testid: "ai-practice-agent-input-field",
                 button_testid: if running {"ai-practice-agent-stop"} else {"ai-practice-agent-send"},
-                value: review.draft.as_str(), max_length: 8000, read_only: false,
+                value: conversation.draft.as_str(), max_length: 8000, read_only: false,
                 placeholder,
                 button_label: if running {"停止生成"} else if has_messages {"发送追问"} else {"开始 AI 解析"},
                 is_stop: running,
                 disabled: !running && !can_send,
-                endpoint: review.attachments_endpoint.clone(), csrf: review.csrf.clone(),
-                attachments: review.attachments.clone(), uploading: review.uploading.clone(),
-                picker_disabled: review.busy || running, picker_testid: "ai-practice-agent-images",
-                oninput: review.on_input.clone(), onkeydown: review.on_keydown.clone(),
-                onclick: if running {review.on_stop.clone()} else {review.on_send.clone()},
+                endpoint: conversation.attachments_endpoint.clone(), csrf: conversation.csrf.clone(),
+                attachments: conversation.attachments.clone(), uploading: conversation.uploading.clone(),
+                picker_disabled: conversation.busy || running, picker_testid: "ai-practice-agent-images",
+                oninput: conversation.on_input.clone(), onkeydown: conversation.on_keydown.clone(),
+                onclick: if running {conversation.on_stop.clone()} else {conversation.on_send.clone()},
             })}
         </AiComposerArea>
     };
-    let overlay = if review.delete_open {
-        html! {
-            <div class="absolute inset-0 z-20 flex items-center justify-center bg-black/40 p-4"
-                role="dialog" aria-modal="true" aria-label="确认删除 AI 会话"
-                data-testid="ai-practice-agent-delete-dialog">
-                <div class="w-full max-w-sm space-y-4 rounded-box bg-base-100 p-5 shadow-xl">
-                    <p>{"确定删除这道题的 AI 会话和全部追问吗？"}</p>
-                    if let Some(error) = review.delete_error.as_ref() {
-                        <p class="text-sm text-error" role="alert" data-testid="ai-practice-agent-delete-error">{error.clone()}</p>
-                    }
-                    <div class="flex justify-end gap-2">
-                        <button type="button" class="btn btn-ghost btn-sm" data-testid="ai-practice-agent-delete-cancel"
-                            disabled={review.deleting} onclick={review.on_cancel_delete.clone()}>{"取消"}</button>
-                        <button type="button" class="btn btn-error btn-sm" data-testid="ai-practice-agent-delete-confirm"
-                            disabled={review.deleting} onclick={review.on_confirm_delete.clone()}>{"确认删除"}</button>
-                    </div>
-                </div>
-            </div>
-        }
-    } else {
-        Html::default()
+    let overlay = html! {
+        <AiDeleteDialog visible={conversation.delete_open}
+            test_prefix="ai-practice-agent-delete" aria_label="确认删除 AI 会话"
+            prompt="确定删除这道题的 AI 会话和全部追问吗？"
+            error={conversation.delete_error.clone()} submitting={conversation.deleting}
+            on_cancel={conversation.on_cancel_delete.clone()}
+            on_confirm={conversation.on_confirm_delete.clone()}/>
     };
     enum AgentRow {
         Message(usize),
@@ -634,7 +258,7 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
     let rows = {
         let mut rows = Vec::new();
         let mut tools = Vec::new();
-        for (index, message) in review.messages.iter().enumerate() {
+        for (index, message) in conversation.messages.iter().enumerate() {
             if let Some(tool) = message.tool.as_ref() {
                 tools.push(tool.clone());
             } else {
@@ -654,78 +278,33 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
             status_test_id="ai-practice-agent-status"
             messages_ref={scroller}
             title="AI 解析与追问" status={status} composer={composer} overlay={overlay}>
-            if let Some(message) = review.agent_error.as_ref() {
+            if let Some(message) = conversation.error.as_ref() {
                 <p class="text-sm text-error" role="alert">{message.clone()}</p>
             }
-            if !has_messages && !running && review.agent_error.is_none() {
+            if !has_messages && !running && conversation.error.is_none() {
                 <p class="text-sm text-base-content/60">{"AI 根据原题、相关给定材料和你的要求进行解析，来源参考答案仅作参考。"}</p>
             }
             {for rows.iter().map(|row| match row {
-                AgentRow::Tools(tools) => html! { <AiPracticeToolActivity tools={tools.clone()}/> },
+                AgentRow::Tools(tools) => html! { <AiToolActivity tools={tools.clone()}/> },
                 AgentRow::Message(index) => {
-                    let message = &review.messages[*index];
+                    let message = &conversation.messages[*index];
                     html! {
-                        <div class={if message.role == "user" {"rounded-xl bg-primary/10 p-3"} else {"py-2"}}>
-                            <div class="mb-2 text-xs font-semibold text-base-content/60">{if message.role == "user" {"你的追问"} else {"AI 解析"}}</div>
-                            if message.role == "assistant" {
-                                <AiReply content={message.content.clone()}/>
+                        <AiMessageRow assistant={message.role != "user"}
+                            content={if message.role == "assistant" {
+                                html! { <AiReply content={message.content.clone()}/> }
                             } else {
-                                <div class="study-markdown">{render_question_bank_markdown(&message.content)}</div>
-                            }
-                        </div>
+                                html! { <div class="study-markdown">{render_question_bank_markdown(&message.content)}</div> }
+                            }}/>
                     }
                 }
             })}
-            if !review.partial.is_empty() {
+            if !conversation.partial.is_empty() {
                 <div class="py-2" data-testid="ai-practice-agent-stream">
                     <div class="mb-2 text-xs font-semibold text-base-content/60">{"AI 正在回复"}</div>
-                    <StreamingMarkdown markdown={review.partial.clone()} complete={streaming_markdown_complete(&review.partial)}/>
+                    <StreamingMarkdown markdown={conversation.partial.clone()} complete={streaming_markdown_complete(&conversation.partial)}/>
                 </div>
             }
         </AiReviewPanel>
-    }
-}
-
-#[derive(Properties, PartialEq)]
-struct AiPracticeToolActivityProps {
-    tools: Vec<AiPracticeTool>,
-}
-
-#[function_component(AiPracticeToolActivity)]
-fn ai_practice_tool_activity(props: &AiPracticeToolActivityProps) -> Html {
-    let opened = use_state(|| false);
-    let toggle = {
-        let opened = opened.clone();
-        Callback::from(move |_: MouseEvent| opened.set(!*opened))
-    };
-    let status = if props.tools.iter().any(|tool| tool.status == "running") {
-        "调用中"
-    } else if props.tools.iter().any(|tool| tool.status == "failed") {
-        "失败"
-    } else if props.tools.iter().all(|tool| tool.status == "stopped") {
-        "已停止"
-    } else {
-        "完成"
-    };
-    let summary = props
-        .tools
-        .last()
-        .map(|tool| {
-            if tool.detail.is_empty() {
-                tool.name.clone()
-            } else {
-                tool.detail.clone()
-            }
-        })
-        .unwrap_or_default();
-    html! {
-        <ToolActivity test_id="ai-practice-agent-tools" summary_test_id="ai-practice-agent-tools-summary"
-            label={format!("工具调用 · {status}")} summary={summary}
-            opened={*opened} on_toggle={toggle}>
-            {for props.tools.iter().map(|tool| tool_execution_item(
-                &format!("{} · {}", tool.name, tool_status_label(&tool.status)),
-                &tool.detail, "", "ai-practice-agent"))}
-        </ToolActivity>
     }
 }
 
@@ -1003,15 +582,5 @@ pub(crate) fn ai_practice_favorites_page(props: &AiPracticeFavoritesPageProps) -
             })}>
             <div class="space-y-3" data-testid="ai-practice-favorites-page-content">{body}</div>
         </TrainingSetupLayout>
-    }
-}
-
-fn tool_status_label(status: &str) -> &'static str {
-    match status {
-        "running" => "调用中",
-        "complete" | "completed" => "完成",
-        "failed" => "失败",
-        "stopped" => "已停止",
-        _ => "已调用",
     }
 }

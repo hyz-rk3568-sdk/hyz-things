@@ -899,7 +899,8 @@ pub(crate) fn question_bank_shenlun(props: &QuestionBankShenlunProps) -> Html {
                     if let Some(preview)=card_preview {
                         <div class="min-h-0 flex-1 overflow-y-auto p-3" data-testid="shenlun-flashcard-workspace">
                             <FavoriteFlashcardWorkspace key={question_id.clone()}
-                                question_id={question_id.clone()} preview={preview.clone()}
+                                target={FavoriteCardTarget::Question(question_id.clone())}
+                                preview={preview.clone()}
                                 csrf={props.csrf.clone()}
                                 initial_card_id={(*initial_card_id).clone()}
                                 on_close={Callback::from({

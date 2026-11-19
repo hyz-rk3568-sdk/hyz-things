@@ -350,7 +350,8 @@ pub(crate) fn collection_question_review(props: &CollectionQuestionReviewProps) 
                 if *creating {
                     if let Some(value) = &*preview {
                         <div class="min-h-0 flex-1 overflow-y-auto p-3" data-testid="collection-review-flashcard-pane">
-                            <FavoriteFlashcardWorkspace key={format!("{}-{}", item.question_id, *index)} question_id={item.question_id.clone()}
+                            <FavoriteFlashcardWorkspace key={format!("{}-{}", item.question_id, *index)}
+                                target={FavoriteCardTarget::Question(item.question_id.clone())}
                                 preview={value.clone()} csrf={props.csrf.clone()}
                                 initial_card_id={props.card_ids.get(*index).cloned().or_else(|| props.initial_card_id.clone())}
                                 on_navigation_blocked={Callback::from({ let navigation_blocked=navigation_blocked.clone(); move |blocked| navigation_blocked.set(blocked) })}

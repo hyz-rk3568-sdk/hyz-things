@@ -108,7 +108,11 @@ impl FavoriteFlashcardWriterPort for Fake {
             .unwrap_or(&card.source_file);
         let mut cards = self.written.lock().unwrap();
         let Some(existing) = cards.iter_mut().find(|existing| {
-            existing.question_id == card.question_id && existing.target_deck == deck
+            existing.target_deck == deck
+                && card
+                    .question_id
+                    .as_deref()
+                    .is_none_or(|question_id| existing.question_id == question_id)
         }) else {
             return Err(FlashcardError::NotFound);
         };
@@ -131,7 +135,11 @@ impl FavoriteFlashcardWriterPort for Fake {
         let mut cards = self.written.lock().unwrap();
         let before = cards.len();
         cards.retain(|existing| {
-            !(existing.question_id == card.question_id && existing.target_deck == deck)
+            !(existing.target_deck == deck
+                && card
+                    .question_id
+                    .as_deref()
+                    .is_none_or(|question_id| existing.question_id == question_id))
         });
         Ok(FavoriteMutationResult {
             relative_path: card.source_file,
@@ -220,6 +228,7 @@ impl hyz_things::application::ai_practice::AiPracticeAgentPort for Fake {
                 |(_, content)| hyz_things::domain::ai_practice::AiPracticeMessage {
                     role: "user".into(),
                     content: content.clone(),
+                    tool: None,
                 },
             )
             .collect();
@@ -230,10 +239,19 @@ impl hyz_things::application::ai_practice::AiPracticeAgentPort for Fake {
             error: None,
         })
     }
+    async fn attach(
+        &self,
+        _: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
+        _: &str,
+        _: &[u8],
+    ) -> Result<String, hyz_things::application::ai_practice::AiPracticeError> {
+        Ok("attachment-1".into())
+    }
     async fn send(
         &self,
         id: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
         message: &str,
+        _: &[String],
     ) -> Result<(), hyz_things::application::ai_practice::AiPracticeError> {
         self.ai_messages
             .lock()
@@ -246,6 +264,22 @@ impl hyz_things::application::ai_practice::AiPracticeAgentPort for Fake {
         _: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
     ) -> Result<(), hyz_things::application::ai_practice::AiPracticeError> {
         Ok(())
+    }
+    async fn delete(
+        &self,
+        id: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
+    ) -> Result<(), hyz_things::application::ai_practice::AiPracticeError> {
+        self.ai_messages
+            .lock()
+            .unwrap()
+            .retain(|(key, _)| key != id);
+        Ok(())
+    }
+    fn subscribe(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<hyz_things::domain::ai_practice::AiPracticeQuestionId>
+    {
+        tokio::sync::broadcast::channel(1).1
     }
 }
 impl ClockPort for Fake {
@@ -493,6 +527,55 @@ async fn preview_reports_existing_card_and_edit_delete_sync_directly() {
     assert!(!deleted.retryable);
     assert!(fake.written.lock().unwrap().is_empty());
     assert!(app.preview(QUESTION).await.unwrap().existing.is_empty());
+}
+
+#[tokio::test]
+async fn source_card_uuid_previews_edits_and_deletes_without_a_question_id() {
+    let (app, fake, cards) = setup();
+    let root = "用户整理/数量关系/工程效率/错题";
+    fake.written.lock().unwrap().push(NewFavoriteCard {
+        // The card file still records the question it came from; AI practice
+        // only passes the card UUID.
+        question_id: QUESTION.into(),
+        target_deck: root.into(),
+        front: "方法卡正面".into(),
+        back: "旧背面".into(),
+        correct_answer: vec![],
+        assets: vec![],
+    });
+    cards.sync().await.unwrap();
+
+    let preview = app.preview_card(CARD).await.unwrap();
+    assert!(!preview.eligibility.eligible);
+    assert_eq!(preview.front, "方法卡正面");
+    assert_eq!(preview.existing.len(), 1);
+    assert_eq!(preview.existing[0].card_id, CARD);
+    assert_eq!(preview.existing[0].back, "旧背面");
+    assert_eq!(
+        preview.existing[0].mode,
+        Some(FlashcardCreationMode::UserOrganized)
+    );
+
+    let updated = app
+        .update_card(
+            CARD,
+            UpdateFavoriteFlashcard {
+                back: "新背面".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.status, "updated_synced");
+    assert_eq!(fake.written.lock().unwrap()[0].back, "新背面");
+    assert_eq!(
+        app.preview_card(CARD).await.unwrap().existing[0].back,
+        "新背面"
+    );
+
+    let deleted = app.delete_card(CARD).await.unwrap();
+    assert_eq!(deleted.status, "deleted_synced");
+    assert!(fake.written.lock().unwrap().is_empty());
+    assert!(app.preview_card(CARD).await.is_err());
 }
 
 #[tokio::test]
@@ -784,6 +867,96 @@ async fn existing_flashcard_http_updates_and_deletes_with_direct_sync() {
     assert_eq!(deleted["status"], "deleted_synced");
     assert_eq!(deleted["retryable"], false);
     assert!(fake.written.lock().unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test]
+async fn source_card_uuid_http_previews_edits_and_deletes_with_csrf() {
+    let (task, base, cookie, fake) = server().await;
+    let client = reqwest::Client::new();
+    let create = client
+        .post(format!(
+            "{base}/api/v1/question-bank/practice/questions/{QUESTION}/flashcard"
+        ))
+        .header("cookie", &cookie)
+        .header("origin", &base)
+        .header("x-hyz-csrf", "fc-csrf")
+        .json(&request())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), 200);
+
+    let card = format!("{base}/api/v1/study/cards/{CARD}");
+    let preview: serde_json::Value = client
+        .get(format!("{card}/flashcard-preview"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["eligible"], false);
+    assert_eq!(preview["existing"][0]["card_id"], CARD);
+
+    let unauthorized = client
+        .put(&card)
+        .header("cookie", &cookie)
+        .header("origin", "https://foreign.example")
+        .header("x-hyz-csrf", "fc-csrf")
+        .json(&serde_json::json!({ "back": "blocked" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), 403);
+    let malformed = client
+        .put(&card)
+        .header("cookie", &cookie)
+        .header("origin", &base)
+        .header("x-hyz-csrf", "fc-csrf")
+        .json(&serde_json::json!({ "back": "ok", "path": "/tmp/escape" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400);
+
+    let updated: serde_json::Value = client
+        .put(&card)
+        .header("cookie", &cookie)
+        .header("origin", &base)
+        .header("x-hyz-csrf", "fc-csrf")
+        .json(&serde_json::json!({ "back": "来源卡新背面" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["status"], "updated_synced");
+    assert_eq!(fake.written.lock().unwrap()[0].back, "来源卡新背面");
+
+    let deleted: serde_json::Value = client
+        .delete(&card)
+        .header("content-type", "application/json")
+        .header("cookie", &cookie)
+        .header("origin", &base)
+        .header("x-hyz-csrf", "fc-csrf")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deleted["status"], "deleted_synced");
+    assert!(fake.written.lock().unwrap().is_empty());
+    let missing = client
+        .get(format!("{card}/flashcard-preview"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
     task.abort();
 }
 

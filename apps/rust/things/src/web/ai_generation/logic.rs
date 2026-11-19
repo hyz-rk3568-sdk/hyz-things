@@ -44,6 +44,8 @@ struct LogicScrollPaneProps {
     header_actions: Html,
     #[prop_or_default]
     ai_page: Option<Html>,
+    #[prop_or_default]
+    flashcard_page: Option<Html>,
 }
 
 #[function_component(LogicScrollPane)]
@@ -57,6 +59,10 @@ fn logic_scroll_pane(props: &LogicScrollPaneProps) -> Html {
     let refresh_edges = scroll.refresh;
     let on_scroll = scroll.on_scroll;
     let scratchpad_open = use_context::<bool>().unwrap_or(false);
+    let page = props
+        .flashcard_page
+        .clone()
+        .or_else(|| props.ai_page.clone());
     {
         let question_scroll = question_scroll.clone();
         let answer_scroll = answer_scroll.clone();
@@ -111,7 +117,7 @@ fn logic_scroll_pane(props: &LogicScrollPaneProps) -> Html {
                         if !scratchpad_open {
                             {props.header_actions.clone()}
                         }
-                        if scratchpad_open && props.ai_page.is_none() {
+                        if scratchpad_open && page.is_none() {
                             <div class="flex shrink-0 gap-1" role="group" aria-label="选项滚动" data-testid={format!("{prefix}-answer-scroll-buttons")}>
                                 <MaterialScrollButton passage={answer_scroll.clone()} up={true}
                                     disabled={!answer_edges.can_scroll_up} question_index={props.question_index} target="选项" />
@@ -121,9 +127,9 @@ fn logic_scroll_pane(props: &LogicScrollPaneProps) -> Html {
                         }
                     </div>}}/>
                 <article ref={answer_scroll} onscroll={on_scroll}
-                    class={classes!("min-h-0", "flex-1", "touch-pan-y", if props.ai_page.is_some() {"flex flex-col overflow-hidden"} else {"overflow-y-auto overscroll-contain px-4 pb-8 sm:px-6"})}
+                    class={classes!("min-h-0", "flex-1", "touch-pan-y", if page.is_some() {"flex flex-col overflow-hidden"} else {"overflow-y-auto overscroll-contain px-4 pb-8 sm:px-6"})}
                     data-testid={format!("{prefix}-answer-scroll")} data-ink-pane="answer">
-                    {props.ai_page.clone().unwrap_or_else(|| props.answers.clone())}
+                    {page.unwrap_or_else(|| props.answers.clone())}
                 </article>
                 </section>
             }}
@@ -191,7 +197,13 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
         session_id: score.id.clone(),
         question: (*current).min(score.questions.len().saturating_sub(1)),
     });
-    let practice = use_ai_practice_review(practice_id, props.csrf.clone());
+    let practice_card_id = result.as_ref().as_ref().and_then(|score| {
+        score
+            .questions
+            .get((*current).min(score.questions.len().saturating_sub(1)))
+            .map(|question| question.card_id.clone())
+    });
+    let practice = use_ai_practice_review(practice_id, practice_card_id, props.csrf.clone());
     let reload = use_state(|| 0u32);
     let clock = use_state(Date::now);
     let offset = use_state(|| 0f64);
@@ -210,6 +222,12 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
             result.as_ref().map(|r| r.id.clone()),
             *current,
             (*opened_card).clone(),
+            *practice.flashcard_open,
+            practice
+                .flashcard
+                .as_ref()
+                .map(|preview| preview.existing.first().map(|card| card.back.clone())),
+            practice.flashcard_error.clone(),
         );
         use_effect_with(math_view, move |_| {
             hydrate_math();
@@ -740,11 +758,27 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
         let answer_actions = html! {
             <AiPracticeHeaderControls review={practice.clone()}/>
         };
-        let ai_page = practice.active.then(|| {
+        let ai_page = practice.conversation.active.then(|| {
             html! {
                 <AiPracticeAgentPage review={practice.clone()}/>
             }
         });
+        let flashcard_page = if *practice.flashcard_open {
+            practice.flashcard.as_ref().map(|preview| {
+                html! {
+                    <div class="min-h-0 flex-1 overflow-y-auto p-3" data-testid={format!("{prefix}-flashcard-pane")}>
+                        <FavoriteFlashcardWorkspace
+                            target={FavoriteCardTarget::Card}
+                            preview={preview.clone()} csrf={practice.conversation.csrf.clone()}
+                            show_correct_answer={false}
+                            on_changed={practice.on_flashcard_changed.clone()}
+                            on_close={practice.on_flashcard_close.clone()}/>
+                    </div>
+                }
+            })
+        } else {
+            None
+        };
         return html! {
             <TrainingDetailLayout root_class={classes!(TRAINING_WORKSPACE_ROOT, "z-[70]")} test_id={format!("{prefix}-result")}
                 leading={html! {
@@ -766,7 +800,7 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                     <TrainingSwipeSurface current={current.clone()} total={score.questions.len()}><InkOverlay question_index={index} responsive={true} scroll_linked={true} persist_key={format!("{prefix}-{}-{index}",score.id)}>
                         <LogicScrollPane prefix={prefix} question_index={index} status={grade}
                             right_title={format!("第 {}/{} 题 · {}", index+1, score.questions.len(), grade)}
-                            header_actions={answer_actions} ai_page={ai_page}
+                            header_actions={answer_actions} ai_page={ai_page} flashcard_page={flashcard_page}
                             question={html! {
                                 <div class="study-markdown whitespace-pre-wrap break-words text-base font-normal leading-8" data-testid={format!("{prefix}-question")}>
                                     {render_markdown(&q.question, "")}
@@ -779,8 +813,6 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                                         {answer_stats.clone()}
                                         <h3 class="mt-3 font-bold">{"原始解析"}</h3>
                                         <div class="study-markdown mt-2 whitespace-pre-wrap text-base leading-7 text-base-content/75" data-testid={format!("{prefix}-explanation")}>{render_markdown(&q.explanation, "")}</div>
-                                        <RelatedMethodCard key={format!("{prefix}-{}-{index}", score.id)}
-                                            card_id={Some(q.card_id.clone())} test_id={format!("{prefix}-related-card")} />
                                     </div>
                                 </div>
                             }}

@@ -62,12 +62,40 @@ struct UpdateFavoriteCard {
     back: String,
 }
 
-fn favorite_endpoint(id: &str, action: &str) -> String {
-    format!("/api/v1/question-bank/practice/questions/{id}/{action}")
+/// Where the shared flashcard editor reads its identity from. Question-bank
+/// cards are owned by a question UUID; AI practice questions only carry the
+/// source card UUID, so that flow edits/deletes the exact card by itself.
+#[derive(Clone, PartialEq)]
+pub(crate) enum FavoriteCardTarget {
+    Question(String),
+    Card,
 }
 
-fn favorite_card_endpoint(id: &str, card_id: &str) -> String {
-    format!("/api/v1/question-bank/practice/questions/{id}/flashcard/{card_id}")
+impl FavoriteCardTarget {
+    fn create_endpoint(&self) -> Option<String> {
+        match self {
+            Self::Question(id) => Some(format!(
+                "/api/v1/question-bank/practice/questions/{id}/flashcard"
+            )),
+            Self::Card => None,
+        }
+    }
+
+    fn card_endpoint(&self, card_id: &str) -> String {
+        match self {
+            Self::Question(id) => {
+                format!("/api/v1/question-bank/practice/questions/{id}/flashcard/{card_id}")
+            }
+            Self::Card => format!("/api/v1/study/cards/{card_id}"),
+        }
+    }
+
+    fn favorite_endpoint(&self) -> Option<String> {
+        match self {
+            Self::Question(id) => Some(format!("/api/v1/question-bank/practice/favorites/{id}")),
+            Self::Card => None,
+        }
+    }
 }
 
 fn target_mode(path: &str) -> Option<FavoriteCardMode> {
@@ -100,14 +128,16 @@ fn favorite_default_target(preview: &FavoritePreview) -> String {
         .unwrap_or_default()
 }
 
-fn favorite_content(value: &FavoritePreview) -> Html {
+fn favorite_content(value: &FavoritePreview, show_correct_answer: bool) -> Html {
     html! {
         <>
             <div class="study-markdown question-bank-passage">{render_question_bank_markdown(&value.front)}</div>
-            <section class="rounded-box border border-base-content/15 p-4" aria-label="正确答案">
-                <h3 class="font-semibold">{"正确答案"}</h3>
-                <p data-testid="favorite-question-answer">{if value.correct_answer.is_empty() {"原题暂无标准答案".to_owned()} else {value.correct_answer.join("、")}}</p>
-            </section>
+            if show_correct_answer {
+                <section class="rounded-box border border-base-content/15 p-4" aria-label="正确答案">
+                    <h3 class="font-semibold">{"正确答案"}</h3>
+                    <p data-testid="favorite-question-answer">{if value.correct_answer.is_empty() {"原题暂无标准答案".to_owned()} else {value.correct_answer.join("、")}}</p>
+                </section>
+            }
         </>
     }
 }
@@ -120,10 +150,12 @@ enum FavoriteCardFormMode {
 
 #[derive(Clone, Properties, PartialEq)]
 struct FavoriteCardFormProps {
-    question_id: String,
+    target: FavoriteCardTarget,
     preview: FavoritePreview,
     csrf: String,
     mode: FavoriteCardFormMode,
+    #[prop_or(true)]
+    show_correct_answer: bool,
     #[prop_or_default]
     existing_cards: Vec<FavoriteExistingCard>,
     #[prop_or_default]
@@ -252,8 +284,10 @@ fn favorite_card_form(props: &FavoriteCardFormProps) -> Html {
             let on_changed = props.on_changed.clone();
             let on_close = props.on_close.clone();
             let csrf = props.csrf.clone();
-            let endpoint = favorite_endpoint(&props.question_id, "flashcard");
-            let question_id = props.question_id.clone();
+            let Some(endpoint) = props.target.create_endpoint() else {
+                return;
+            };
+            let favorite_endpoint = props.target.favorite_endpoint();
             let also_favorite = *also_favorite;
             spawn_local(async move {
                 let response = post_json_response::<_, FavoriteCardResult>(
@@ -273,18 +307,20 @@ fn favorite_card_form(props: &FavoriteCardFormProps) -> Html {
                         let synced = !value.retryable;
                         let mut favorite_ok = true;
                         if also_favorite {
-                            let favorite = post_json_response::<_, FavoriteState>(
-                                &format!("/api/v1/question-bank/practice/favorites/{question_id}"),
-                                &csrf,
-                                &SetFavorite { favorite: true },
-                                "收藏本题",
-                            )
-                            .await;
-                            if let Err(message) = favorite {
-                                favorite_ok = false;
-                                error.set(Some(format!(
-                                    "闪卡已保存，但收藏本题失败：{message}。可稍后在题目星标处重试。"
-                                )));
+                            if let Some(favorite_endpoint) = favorite_endpoint.as_deref() {
+                                let favorite = post_json_response::<_, FavoriteState>(
+                                    favorite_endpoint,
+                                    &csrf,
+                                    &SetFavorite { favorite: true },
+                                    "收藏本题",
+                                )
+                                .await;
+                                if let Err(message) = favorite {
+                                    favorite_ok = false;
+                                    error.set(Some(format!(
+                                        "闪卡已保存，但收藏本题失败：{message}。可稍后在题目星标处重试。"
+                                    )));
+                                }
                             }
                         }
                         create_result.set(Some(value));
@@ -340,7 +376,7 @@ fn favorite_card_form(props: &FavoriteCardFormProps) -> Html {
             let Some(card) = existing.as_ref() else {
                 return;
             };
-            let endpoint = favorite_card_endpoint(&props.question_id, &card.card_id);
+            let endpoint = props.target.card_endpoint(&card.card_id);
             spawn_local(async move {
                 let response = put_json_response::<_, FavoriteMutationResult>(
                     &endpoint,
@@ -403,7 +439,7 @@ fn favorite_card_form(props: &FavoriteCardFormProps) -> Html {
             let Some(card) = existing.as_ref() else {
                 return;
             };
-            let endpoint = favorite_card_endpoint(&props.question_id, &card.card_id);
+            let endpoint = props.target.card_endpoint(&card.card_id);
             spawn_local(async move {
                 let response =
                     delete_json_response::<FavoriteMutationResult>(&endpoint, &csrf, "删除并同步")
@@ -709,7 +745,7 @@ fn favorite_card_form(props: &FavoriteCardFormProps) -> Html {
                         </span>
                     </summary>
                     <div class="space-y-3 border-t border-base-content/10 p-4">
-                        <div class="min-w-0" data-testid="favorite-flashcard-front-preview">{favorite_content(&props.preview)}</div>
+                        <div class="min-w-0" data-testid="favorite-flashcard-front-preview">{favorite_content(&props.preview, props.show_correct_answer)}</div>
                         <section class="min-w-0">
                             <h4 class="mb-1 text-xs font-semibold text-base-content/60">{"背面"}</h4>
                             <div key={(*back).clone()} class="study-markdown min-w-0" data-testid="favorite-flashcard-back-preview">
@@ -730,9 +766,11 @@ fn favorite_card_form(props: &FavoriteCardFormProps) -> Html {
 
 #[derive(Clone, Properties, PartialEq)]
 pub(crate) struct FavoriteFlashcardWorkspaceProps {
-    pub(crate) question_id: String,
+    pub(crate) target: FavoriteCardTarget,
     pub(crate) preview: FavoritePreview,
     pub(crate) csrf: String,
+    #[prop_or(true)]
+    pub(crate) show_correct_answer: bool,
     #[prop_or_default]
     pub(crate) initial_card_id: Option<String>,
     pub(crate) on_close: Callback<()>,
@@ -776,8 +814,9 @@ pub(crate) fn favorite_flashcard_workspace(props: &FavoriteFlashcardWorkspacePro
         });
         html! {
             <FavoriteCardForm key={existing.card_id.clone()}
-                question_id={props.question_id.clone()} preview={props.preview.clone()}
+                target={props.target.clone()} preview={props.preview.clone()}
                 mode={FavoriteCardFormMode::Edit(existing.clone())}
+                show_correct_answer={props.show_correct_answer}
                 existing_cards={props.preview.existing.clone()}
                 on_select_card={on_select_card}
                 csrf={props.csrf.clone()}
@@ -786,8 +825,9 @@ pub(crate) fn favorite_flashcard_workspace(props: &FavoriteFlashcardWorkspacePro
         }
     } else {
         html! {
-            <FavoriteCardForm question_id={props.question_id.clone()}
+            <FavoriteCardForm target={props.target.clone()}
                 preview={props.preview.clone()} mode={FavoriteCardFormMode::Create}
+                show_correct_answer={props.show_correct_answer}
                 csrf={props.csrf.clone()}
                 on_navigation_blocked={props.on_navigation_blocked.clone()}
                 on_changed={props.on_changed.clone()} on_close={props.on_close.clone()}/>

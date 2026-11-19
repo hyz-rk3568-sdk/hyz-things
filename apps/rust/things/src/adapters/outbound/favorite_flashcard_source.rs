@@ -317,12 +317,14 @@ impl FilesystemFavoriteFlashcardWriter {
 
     fn mutate_blocking(
         &self,
-        question_id: String,
+        question_id: Option<String>,
         card_id: crate::domain::flashcards::FlashcardId,
         source_file: String,
         back: Option<String>,
     ) -> Result<FavoriteMutationResult, FlashcardError> {
-        validate_question_id(&question_id)?;
+        if let Some(question_id) = question_id.as_deref() {
+            validate_question_id(question_id)?;
+        }
         validate_source_file_path(&source_file)?;
         if let Some(back) = &back {
             validate_back(back)?;
@@ -369,7 +371,10 @@ impl FilesystemFavoriteFlashcardWriter {
         let parsed = parse_markdown_text(&text, &source_file)
             .map_err(|error| unavailable(format!("{source_file}: {}", error.message)))?;
         let Some(current) = parsed.cards.iter().find(|card| {
-            card.id == card_id && card.source_question_id.as_deref() == Some(question_id.as_str())
+            card.id == card_id
+                && question_id.as_deref().is_none_or(|question_id| {
+                    card.source_question_id.as_deref() == Some(question_id)
+                })
         }) else {
             return if back.is_none() {
                 Ok(FavoriteMutationResult {
@@ -390,7 +395,8 @@ impl FilesystemFavoriteFlashcardWriter {
                 });
             }
         }
-        let Some(block) = locate_card_block(&lines, card_id.as_str(), &question_id)? else {
+        let Some(block) = locate_card_block(&lines, card_id.as_str(), question_id.as_deref())?
+        else {
             return if back.is_none() {
                 Ok(FavoriteMutationResult {
                     relative_path: source_file,
@@ -728,7 +734,7 @@ struct CardBlock {
 fn locate_card_block(
     lines: &[String],
     card_id: &str,
-    question_id: &str,
+    question_id: Option<&str>,
 ) -> Result<Option<CardBlock>, FlashcardError> {
     let starts = lines
         .iter()
@@ -743,7 +749,9 @@ fn locate_card_block(
         };
         let id = card_marker(section, "hyz-card-id");
         let question = card_marker(section, "hyz-source-question-id");
-        if id == Some(card_id) && question == Some(question_id) {
+        if id == Some(card_id)
+            && question_id.is_none_or(|question_id| question == Some(question_id))
+        {
             return Ok(Some(CardBlock {
                 start,
                 end,
@@ -1107,7 +1115,7 @@ mod tests {
         let writer: Arc<dyn FavoriteFlashcardWriterPort> = Arc::new(fixture.writer());
         let result = writer
             .update_back(UpdateFavoriteCard {
-                question_id: first_question.clone(),
+                question_id: Some(first_question.clone()),
                 card_id: FlashcardId::new(first_id).unwrap(),
                 source_file: source.into(),
                 back: "## 新思路\n\n先统一单位。".into(),
@@ -1143,7 +1151,7 @@ mod tests {
 
         let unchanged = writer
             .update_back(UpdateFavoriteCard {
-                question_id: first_question,
+                question_id: Some(first_question),
                 card_id: FlashcardId::new("0194f4e0-1234-7000-8000-000000000021").unwrap(),
                 source_file: source.into(),
                 back: "## 新思路\n\n先统一单位。".into(),
@@ -1155,6 +1163,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn card_uuid_edits_do_not_require_a_source_question() {
+        let fixture = Fixture::new();
+        let first_id = "0194f4e0-1234-7000-8000-000000000031";
+        let second_id = "0194f4e0-1234-7000-8000-000000000032";
+        let source = "用户整理/判断推理/论证推理/错题/cards.md";
+        let original = format!(
+            "## Card\n<!-- hyz-card-id: {first_id} -->\n### Front\n方法卡一\n### Back\n旧一\n\n---\n\n## Card\n<!-- hyz-card-id: {second_id} -->\n### Front\n方法卡二\n### Back\n旧二\n"
+        );
+        put(&fixture.root, source, &original);
+        let writer: Arc<dyn FavoriteFlashcardWriterPort> = Arc::new(fixture.writer());
+
+        writer
+            .update_back(UpdateFavoriteCard {
+                question_id: None,
+                card_id: FlashcardId::new(first_id).unwrap(),
+                source_file: source.into(),
+                back: "新背面".into(),
+            })
+            .await
+            .unwrap();
+        let text = fs::read_to_string(fixture.root.join(source)).unwrap();
+        let parsed = parse_markdown_text(&text, source).unwrap();
+        assert_eq!(parsed.cards.len(), 2);
+        assert_eq!(parsed.cards[0].back_markdown, "新背面");
+        assert_eq!(parsed.cards[1].back_markdown, "旧二");
+        assert!(parsed.cards[0].source_question_id.is_none());
+
+        writer
+            .delete(DeleteFavoriteCard {
+                question_id: None,
+                card_id: FlashcardId::new(first_id).unwrap(),
+                source_file: source.into(),
+            })
+            .await
+            .unwrap();
+        let text = fs::read_to_string(fixture.root.join(source)).unwrap();
+        let parsed = parse_markdown_text(&text, source).unwrap();
+        assert_eq!(parsed.cards.len(), 1);
+        assert_eq!(parsed.cards[0].id.as_str(), second_id);
+    }
+
+    #[tokio::test]
     async fn delete_removes_one_exact_block_then_the_empty_file() {
         let fixture = Fixture::new();
         let (original, first_question, second_question, first_id, second_id) = two_card_source();
@@ -1163,7 +1213,7 @@ mod tests {
         let writer: Arc<dyn FavoriteFlashcardWriterPort> = Arc::new(fixture.writer());
         let first = writer
             .delete(DeleteFavoriteCard {
-                question_id: first_question,
+                question_id: Some(first_question),
                 card_id: FlashcardId::new(first_id).unwrap(),
                 source_file: source.into(),
             })
@@ -1181,7 +1231,7 @@ mod tests {
 
         let second = writer
             .delete(DeleteFavoriteCard {
-                question_id: second_question,
+                question_id: Some(second_question),
                 card_id: FlashcardId::new("0194f4e0-1234-7000-8000-000000000022").unwrap(),
                 source_file: source.into(),
             })
@@ -1191,7 +1241,7 @@ mod tests {
         assert!(!fixture.root.join(source).exists());
         let retry = writer
             .delete(DeleteFavoriteCard {
-                question_id: "0194f4e0-1234-7000-8000-000000000012".into(),
+                question_id: Some("0194f4e0-1234-7000-8000-000000000012".into()),
                 card_id: FlashcardId::new("0194f4e0-1234-7000-8000-000000000022").unwrap(),
                 source_file: source.into(),
             })
@@ -1210,7 +1260,7 @@ mod tests {
         assert!(matches!(
             writer
                 .update_back(UpdateFavoriteCard {
-                    question_id: "0194f4e0-1234-7000-8000-000000000099".into(),
+                    question_id: Some("0194f4e0-1234-7000-8000-000000000099".into()),
                     card_id: FlashcardId::new(first_id.clone()).unwrap(),
                     source_file: source.into(),
                     back: "different".into(),
@@ -1221,7 +1271,7 @@ mod tests {
         assert!(matches!(
             writer
                 .update_back(UpdateFavoriteCard {
-                    question_id: first_question,
+                    question_id: Some(first_question),
                     card_id: FlashcardId::new(first_id).unwrap(),
                     source_file: source.into(),
                     back: "text\n---\nmore".into(),

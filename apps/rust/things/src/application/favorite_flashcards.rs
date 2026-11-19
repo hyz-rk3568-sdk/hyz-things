@@ -134,6 +134,48 @@ impl FavoriteFlashcardApplication {
             .await
     }
 
+    /// Preview the exact source card by UUID. AI practice has no question
+    /// identity, so this intentionally exposes edit/delete only.
+    pub async fn preview_card(
+        &self,
+        card_id: &str,
+    ) -> Result<FavoriteFlashcardPreview, FavoriteFlashcardError> {
+        let card_id = FlashcardId::new(card_id).map_err(|_| BankError::Invalid)?;
+        let target = self
+            .flashcards
+            .review_target(&card_id)
+            .await?
+            .ok_or(FlashcardError::NotFound)?;
+        if !target.card.active {
+            return Err(FlashcardError::NotFound.into());
+        }
+        let card = target.card;
+        let mode = crate::domain::favorite_flashcard::resolve_web_target(&card.deck_path)
+            .or_else(|| crate::domain::favorite_flashcard::resolve_target(&card.deck_path))
+            .map(|target| target.mode);
+        Ok(FavoriteFlashcardPreview {
+            eligibility: crate::domain::favorite_flashcard::FavoriteEligibility {
+                eligible: false,
+                reason: Some("来源方法卡仅支持修改或删除".into()),
+                recommended_target: None,
+                allowed_targets: Vec::new(),
+                requires_type_confirmation: false,
+                ai_targets: Vec::new(),
+            },
+            front: card.front_markdown.clone(),
+            correct_answer: Vec::new(),
+            source_revision: card.id.to_string(),
+            existing: vec![FavoriteExistingCard {
+                card_id: card.id.to_string(),
+                deck_path: card.deck_path,
+                source_file: card.source_file,
+                front: card.front_markdown,
+                back: card.back_markdown,
+                mode,
+            }],
+        })
+    }
+
     async fn available_preview(
         &self,
         question: FavoriteQuestion,
@@ -274,14 +316,33 @@ impl FavoriteFlashcardApplication {
         card_id: &str,
         request: UpdateFavoriteFlashcard,
     ) -> Result<FavoriteMutationResult, FavoriteFlashcardError> {
+        self.update_for(Some(question_id.to_owned()), card_id, request)
+            .await
+    }
+
+    /// Edits the exact source card without a question-bank identity. AI
+    /// practice questions carry the source card UUID and no question UUID.
+    pub async fn update_card(
+        &self,
+        card_id: &str,
+        request: UpdateFavoriteFlashcard,
+    ) -> Result<FavoriteMutationResult, FavoriteFlashcardError> {
+        self.update_for(None, card_id, request).await
+    }
+
+    async fn update_for(
+        &self,
+        question_id: Option<String>,
+        card_id: &str,
+        request: UpdateFavoriteFlashcard,
+    ) -> Result<FavoriteMutationResult, FavoriteFlashcardError> {
         let card_id = FlashcardId::new(card_id).map_err(|_| BankError::Invalid)?;
         let permit = self.flashcards.exclusive_write()?;
         let application = self.clone();
-        let question_id = question_id.to_owned();
         tokio::spawn(async move {
             let _permit = permit;
             application
-                .update_locked(&question_id, card_id, request)
+                .update_locked(question_id.as_deref(), card_id, request)
                 .await
         })
         .await
@@ -290,7 +351,7 @@ impl FavoriteFlashcardApplication {
 
     async fn update_locked(
         &self,
-        question_id: &str,
+        question_id: Option<&str>,
         card_id: FlashcardId,
         request: UpdateFavoriteFlashcard,
     ) -> Result<FavoriteMutationResult, FavoriteFlashcardError> {
@@ -305,7 +366,7 @@ impl FavoriteFlashcardApplication {
         let written = self
             .writer
             .update_back(UpdateFavoriteCard {
-                question_id: question_id.to_owned(),
+                question_id: question_id.map(str::to_owned),
                 card_id: card_id.clone(),
                 source_file: target.card.source_file,
                 back: normalize_back(&request.back),
@@ -319,7 +380,10 @@ impl FavoriteFlashcardApplication {
         };
         if let Ok((_, snapshot)) = self.flashcards.sync_locked().await {
             let card = snapshot.cards.iter().find(|card| {
-                card.id == card_id && card.source_question_id.as_deref() == Some(question_id)
+                card.id == card_id
+                    && question_id.is_none_or(|question_id| {
+                        card.source_question_id.as_deref() == Some(question_id)
+                    })
             });
             if let Some(card) = card {
                 if snapshot
@@ -345,13 +409,30 @@ impl FavoriteFlashcardApplication {
         question_id: &str,
         card_id: &str,
     ) -> Result<FavoriteMutationResult, FavoriteFlashcardError> {
+        self.delete_for(Some(question_id.to_owned()), card_id).await
+    }
+
+    /// Deletes the exact source card by UUID for AI practice review.
+    pub async fn delete_card(
+        &self,
+        card_id: &str,
+    ) -> Result<FavoriteMutationResult, FavoriteFlashcardError> {
+        self.delete_for(None, card_id).await
+    }
+
+    async fn delete_for(
+        &self,
+        question_id: Option<String>,
+        card_id: &str,
+    ) -> Result<FavoriteMutationResult, FavoriteFlashcardError> {
         let card_id = FlashcardId::new(card_id).map_err(|_| BankError::Invalid)?;
         let permit = self.flashcards.exclusive_write()?;
         let application = self.clone();
-        let question_id = question_id.to_owned();
         tokio::spawn(async move {
             let _permit = permit;
-            application.delete_locked(&question_id, card_id).await
+            application
+                .delete_locked(question_id.as_deref(), card_id)
+                .await
         })
         .await
         .map_err(|_| FlashcardError::Storage("favorite delete worker failed".into()))?
@@ -359,7 +440,7 @@ impl FavoriteFlashcardApplication {
 
     async fn delete_locked(
         &self,
-        question_id: &str,
+        question_id: Option<&str>,
         card_id: FlashcardId,
     ) -> Result<FavoriteMutationResult, FavoriteFlashcardError> {
         let target = self.flashcards.review_target(&card_id).await?;
@@ -377,7 +458,7 @@ impl FavoriteFlashcardApplication {
             let written = self
                 .writer
                 .delete(DeleteFavoriteCard {
-                    question_id: question_id.to_owned(),
+                    question_id: question_id.map(str::to_owned),
                     card_id: card_id.clone(),
                     source_file,
                 })

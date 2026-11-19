@@ -57,6 +57,25 @@ pub(super) async fn preview(
     }
 }
 
+pub(super) async fn preview_card(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    application: Service,
+    Path(card_id): Path<String>,
+) -> Response {
+    if let Err(response) = authorize_sensitive_read(&state, &headers).await {
+        return response;
+    }
+    let app = match service(application) {
+        Ok(app) => app,
+        Err(response) => return response,
+    };
+    match app.preview_card(&card_id).await {
+        Ok(preview) => Json(preview).into_response(),
+        Err(error) => failure(error),
+    }
+}
+
 pub(super) async fn create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -119,6 +138,49 @@ pub(super) async fn delete(
         Err(response) => return response,
     };
     match app.delete(&id, &card_id).await {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => failure(error),
+    }
+}
+
+pub(super) async fn update_card(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    application: Service,
+    Path(card_id): Path<String>,
+    payload: Result<Json<UpdateFavoriteFlashcard>, JsonRejection>,
+) -> Response {
+    if let Err(response) = authorize_sensitive_control_admin(&state, &headers).await {
+        return response;
+    }
+    let request = match decode_control_json(payload) {
+        Ok(request) => request,
+        Err(error) => return error.response(),
+    };
+    let app = match service(application) {
+        Ok(app) => app,
+        Err(response) => return response,
+    };
+    match app.update_card(&card_id, request).await {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => failure(error),
+    }
+}
+
+pub(super) async fn delete_card(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    application: Service,
+    Path(card_id): Path<String>,
+) -> Response {
+    if let Err(response) = authorize_sensitive_control_admin(&state, &headers).await {
+        return response;
+    }
+    let app = match service(application) {
+        Ok(app) => app,
+        Err(response) => return response,
+    };
+    match app.delete_card(&card_id).await {
         Ok(result) => Json(result).into_response(),
         Err(error) => failure(error),
     }

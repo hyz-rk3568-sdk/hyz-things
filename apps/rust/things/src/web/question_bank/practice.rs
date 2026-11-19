@@ -1946,7 +1946,7 @@ pub(crate) fn question_bank_training(props: &QuestionBankTrainingProps) -> Html 
                         if let Some(preview) = &card_preview {
                             <div class="min-h-0 flex-1 overflow-y-auto p-3" data-testid="question-bank-practice-flashcard-pane">
                                 <FavoriteFlashcardWorkspace key={item.item.question_id.clone()}
-                                    question_id={item.item.question_id.clone()}
+                                    target={FavoriteCardTarget::Question(item.item.question_id.clone())}
                                     preview={preview.clone()} csrf={props.csrf.clone()}
                                     on_changed={flashcard_changed.clone()}
                                     on_close={Callback::from({

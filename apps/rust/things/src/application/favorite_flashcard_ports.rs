@@ -28,7 +28,9 @@ pub struct FavoriteWriteResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateFavoriteCard {
-    pub question_id: String,
+    /// Present for question-bank review cards. AI practice edits the source
+    /// card by UUID alone because generated questions have no question UUID.
+    pub question_id: Option<String>,
     pub card_id: FlashcardId,
     pub source_file: String,
     pub back: String,
@@ -36,7 +38,7 @@ pub struct UpdateFavoriteCard {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteFavoriteCard {
-    pub question_id: String,
+    pub question_id: Option<String>,
     pub card_id: FlashcardId,
     pub source_file: String,
 }

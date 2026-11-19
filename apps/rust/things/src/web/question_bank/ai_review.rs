@@ -888,22 +888,12 @@ pub(crate) fn question_ai_review(props: &QuestionAiReviewProps) -> Html {
             Some(&info.request_id) == (*request_id).as_ref()
                 && matches!(info.status.as_str(), "failed" | "stopped" | "unknown")
         });
-    let status_label = if running {
-        "正在生成".to_owned()
-    } else {
-        match stream
-            .as_ref()
-            .as_ref()
-            .map(|v| v.status.as_str())
-            .or_else(|| current.as_ref().map(|v| v.status.as_str()))
-        {
-            Some("complete") => "已完成".to_owned(),
-            Some("stopped") => "已停止".to_owned(),
-            Some("failed") => "生成失败".to_owned(),
-            Some(_) => "未生成".to_owned(),
-            None => "正在加载".to_owned(),
-        }
-    };
+    let status_source = stream
+        .as_ref()
+        .as_ref()
+        .map(|v| v.status.as_str())
+        .or_else(|| current.as_ref().map(|v| v.status.as_str()));
+    let status_label = ai_conversation_status_label(status_source, running).to_owned();
     let composer = html! {
         <AiComposerArea test_id="question-bank-ai-composer-area">
         if *new_content {
@@ -977,7 +967,7 @@ pub(crate) fn question_ai_review(props: &QuestionAiReviewProps) -> Html {
             question={Some(props.question_content.clone())}
             title={if props.mode=="grade" {"AI 批改与追问"} else {"AI 解析与追问"}}
             status={status_label} composer={composer}
-            overlay={html!{<AiReviewDeleteDialog
+            overlay={html!{<AiDeleteDialog
                 visible={*deleting && current.is_some()}
                 confirmation_required={*delete_confirmation_required}
                 confirm_uncertain={*confirm_delete_uncertain}
