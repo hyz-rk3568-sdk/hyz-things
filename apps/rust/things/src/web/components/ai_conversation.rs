@@ -20,6 +20,88 @@ fn module_key(module: AiPracticeModule) -> &'static str {
     }
 }
 
+fn practice_request_key(id: &AiPracticeQuestionId) -> String {
+    format!(
+        "hyz.ai-practice.request.{}.{}.{}",
+        module_key(id.module),
+        id.session_id,
+        id.question
+    )
+}
+
+fn practice_request_read(id: &AiPracticeQuestionId) -> String {
+    web_sys::window()
+        .and_then(|window| window.session_storage().ok().flatten())
+        .and_then(|storage| storage.get_item(&practice_request_key(id)).ok().flatten())
+        .unwrap_or_default()
+}
+
+fn practice_request_write(id: &AiPracticeQuestionId, value: &str) {
+    if let Some(storage) =
+        web_sys::window().and_then(|window| window.session_storage().ok().flatten())
+    {
+        let key = practice_request_key(id);
+        if value.is_empty() {
+            let _ = storage.remove_item(&key);
+        } else {
+            let _ = storage.set_item(&key, value);
+        }
+    }
+}
+
+/// One id per unanswered turn; a resend after a lost response reuses it so the
+/// server can recognise the turn it already accepted.
+fn practice_request_id(id: &AiPracticeQuestionId) -> String {
+    let existing = practice_request_read(id);
+    if !existing.is_empty() {
+        return existing;
+    }
+    let generated = format!(
+        "{}-{}",
+        js_sys::Date::now() as i64,
+        (js_sys::Math::random() * 1_000_000_000.0) as u64
+    );
+    practice_request_write(id, &generated);
+    generated
+}
+
+fn practice_draft_key(id: &AiPracticeQuestionId) -> String {
+    format!(
+        "hyz.ai-practice.draft.{}.{}.{}",
+        module_key(id.module),
+        id.session_id,
+        id.question
+    )
+}
+
+fn practice_draft_read(id: &AiPracticeQuestionId) -> String {
+    web_sys::window()
+        .and_then(|window| window.session_storage().ok().flatten())
+        .and_then(|storage| storage.get_item(&practice_draft_key(id)).ok().flatten())
+        .unwrap_or_default()
+}
+
+fn practice_draft_write(id: &AiPracticeQuestionId, value: &str) {
+    if let Some(storage) =
+        web_sys::window().and_then(|window| window.session_storage().ok().flatten())
+    {
+        let key = practice_draft_key(id);
+        if value.is_empty() {
+            let _ = storage.remove_item(&key);
+        } else {
+            let _ = storage.set_item(&key, value);
+        }
+    }
+}
+
+fn has_existing_ai_analysis(state: &AiPracticeAgentState) -> bool {
+    state.status == "running"
+        || state
+            .messages
+            .iter()
+            .any(|message| message.role == "assistant" && !message.content.trim().is_empty())
+}
+
 /// Header/status copy shared by every AI 解析与追问 surface.
 pub(crate) fn ai_conversation_status_label(status: Option<&str>, running: bool) -> &'static str {
     if running {
@@ -228,6 +310,8 @@ pub(crate) struct AiConversation {
     pub on_send: Callback<MouseEvent>,
     pub on_stop: Callback<MouseEvent>,
     pub on_keydown: Callback<KeyboardEvent>,
+    pub restore_failed: bool,
+    pub on_restart: Callback<MouseEvent>,
     pub on_ai: Callback<MouseEvent>,
     pub on_original: Callback<MouseEvent>,
     pub on_request_delete: Callback<MouseEvent>,
@@ -252,21 +336,10 @@ pub(crate) fn use_ai_conversation(
     let uploading = use_state(|| false);
     let revision = use_state(|| 0_u64);
     let stream_connected = use_state(|| false);
-    {
-        let agent = agent.clone();
-        let agent_error = agent_error.clone();
-        let draft = draft.clone();
-        let attachments = attachments.clone();
-        let uploading = uploading.clone();
-        use_effect_with(id.clone(), move |_| {
-            agent.set(None);
-            agent_error.set(None);
-            draft.set(String::new());
-            attachments.set(Vec::new());
-            uploading.set(false);
-            || ()
-        });
-    }
+    let chosen = use_mut_ref(|| false);
+    let current_id = use_mut_ref(|| id.clone());
+    let draft_revision = use_mut_ref(|| 0_u64);
+    *current_id.borrow_mut() = id.clone();
     let agent_endpoint = id.as_ref().map(|id| {
         format!(
             "{AGENT}?module={}&session_id={}&question={}",
@@ -291,6 +364,43 @@ pub(crate) fn use_ai_conversation(
             id.question
         )
     });
+    {
+        let agent = agent.clone();
+        let agent_error = agent_error.clone();
+        let draft = draft.clone();
+        let attachments = attachments.clone();
+        let uploading = uploading.clone();
+        let active = active.clone();
+        let chosen = chosen.clone();
+        let endpoint = agent_endpoint.clone();
+        use_effect_with(id.clone(), move |id| {
+            agent.set(None);
+            agent_error.set(None);
+            draft.set(id.as_ref().map(practice_draft_read).unwrap_or_default());
+            attachments.set(Vec::new());
+            uploading.set(false);
+            active.set(false);
+            *chosen.borrow_mut() = false;
+            // Match question-bank review: default to the original explanation
+            // and only open AI when this question already has a transcript.
+            let alive = Rc::new(Cell::new(true));
+            if let Some(endpoint) = endpoint.clone() {
+                let pending = alive.clone();
+                spawn_local(async move {
+                    if let Ok(state) =
+                        fetch_json::<AiPracticeAgentState>(&endpoint, "AI 解析").await
+                    {
+                        if pending.get() && !*chosen.borrow() && has_existing_ai_analysis(&state) {
+                            agent.set(Some(state));
+                            active.set(true);
+                            *chosen.borrow_mut() = true;
+                        }
+                    }
+                });
+            }
+            move || alive.set(false)
+        });
+    }
     {
         let agent = agent.clone();
         let agent_error = agent_error.clone();
@@ -399,7 +509,9 @@ pub(crate) fn use_ai_conversation(
         let active = active.clone();
         let revision = revision.clone();
         let available = id.is_some();
+        let chosen = chosen.clone();
         Callback::from(move |_| {
+            *chosen.borrow_mut() = true;
             if !available || *active {
                 return;
             }
@@ -409,9 +521,14 @@ pub(crate) fn use_ai_conversation(
     };
     let show_original = {
         let active = active.clone();
-        Callback::from(move |_| active.set(false))
+        let chosen = chosen.clone();
+        Callback::from(move |_| {
+            *chosen.borrow_mut() = true;
+            active.set(false);
+        })
     };
     let send = {
+        let agent = agent.clone();
         let id = id.clone();
         let csrf = csrf.clone();
         let busy = agent_busy.clone();
@@ -419,6 +536,8 @@ pub(crate) fn use_ai_conversation(
         let revision = revision.clone();
         let draft = draft.clone();
         let attachments = attachments.clone();
+        let current_id = current_id.clone();
+        let draft_revision = draft_revision.clone();
         Callback::from(move |_: ()| {
             let Some(id) = id.clone() else {
                 return;
@@ -430,8 +549,11 @@ pub(crate) fn use_ai_conversation(
                 .iter()
                 .map(|image| image.id.clone())
                 .collect::<Vec<_>>();
+            let sent_draft = (*draft).clone();
+            let sent_revision = *draft_revision.borrow();
+            let request_id = practice_request_id(&id);
             let message = {
-                let text = draft.trim().to_owned();
+                let text = sent_draft.trim().to_owned();
                 if text.is_empty() {
                     if images.is_empty() {
                         "请解答本题".to_owned()
@@ -450,21 +572,78 @@ pub(crate) fn use_ai_conversation(
             let draft = draft.clone();
             let attachments = attachments.clone();
             let csrf = csrf.clone();
+            let current_id = current_id.clone();
+            let draft_revision = draft_revision.clone();
+            let agent = agent.clone();
             spawn_local(async move {
-                match post_json(
+                match post_json_typed(
                     &format!("{AGENT}/messages"),
                     &csrf,
-                    &serde_json::json!({"id":id,"message":message,"attachments":images}),
+                    &serde_json::json!({"id":id,"message":message,"attachments":images,"request_id":request_id,"fresh":false}),
                     "AI 解析",
                 )
                 .await
                 {
                     Ok(_) => {
-                        draft.set(String::new());
-                        attachments.set(Vec::new());
-                        revision.set(revision.wrapping_add(1));
+                        practice_request_write(&id, "");
+                        if practice_draft_read(&id) == sent_draft {
+                            practice_draft_write(&id, "");
+                        }
+                        if current_id.borrow().as_ref() == Some(&id) {
+                            if *draft_revision.borrow() == sent_revision {
+                                draft.set(String::new());
+                            }
+                            attachments.set(Vec::new());
+                            revision.set(revision.wrapping_add(1));
+                        }
                     }
-                    Err(message) => agent_error.set(Some(message)),
+                    Err(error) => {
+                        let message_text = error.to_string();
+                        // The server may have accepted the turn before the
+                        // response was lost. Confirm against stored state
+                        // before offering a resend that would duplicate it.
+                        let endpoint = format!(
+                            "{AGENT}?module={}&session_id={}&question={}",
+                            module_key(id.module),
+                            id.session_id,
+                            id.question
+                        );
+                        match fetch_json::<AiPracticeAgentState>(&endpoint, "AI 解析").await {
+                            Ok(state)
+                                if state.messages.iter().any(|row| {
+                                    row.role == "user" && row.content == message
+                                }) =>
+                            {
+                                // The turn is stored; treat it as sent and clear
+                                // the pending prompt so it is not sent twice.
+                                practice_request_write(&id, "");
+                                if current_id.borrow().as_ref() == Some(&id) {
+                                    if *draft_revision.borrow() == sent_revision {
+                                        draft.set(String::new());
+                                        practice_draft_write(&id, "");
+                                    }
+                                    attachments.set(Vec::new());
+                                    revision.set(revision.wrapping_add(1));
+                                }
+                                agent.set(Some(state));
+                            }
+                            _ => {
+                                // A definite 4xx rejection was not stored, so a
+                                // later retry starts a new turn. For 5xx or a
+                                // network failure the outcome is unknown; keep
+                                // the request id so a resend stays idempotent.
+                                if error.status().is_some_and(|status| status < 500) {
+                                    practice_request_write(&id, "");
+                                    if error.is_code("ai_practice_attachment_expired") {
+                                        // Old upload ids cannot be reused; let
+                                        // the reader pick the images again.
+                                        attachments.set(Vec::new());
+                                    }
+                                }
+                                agent_error.set(Some(message_text));
+                            }
+                        }
+                    }
                 }
                 busy.set(false);
             });
@@ -510,9 +689,17 @@ pub(crate) fn use_ai_conversation(
     };
     let on_input = {
         let draft = draft.clone();
+        let id = id.clone();
+        let draft_revision = draft_revision.clone();
         Callback::from(move |event: InputEvent| {
             let input: web_sys::HtmlTextAreaElement = event.target_unchecked_into();
-            draft.set(input.value());
+            let value = input.value();
+            let next_revision = draft_revision.borrow().wrapping_add(1);
+            *draft_revision.borrow_mut() = next_revision;
+            if let Some(id) = id.as_ref() {
+                practice_draft_write(id, &value);
+            }
+            draft.set(value);
         })
     };
     let on_keydown = {
@@ -546,6 +733,62 @@ pub(crate) fn use_ai_conversation(
             draft.set(String::new());
             attachments.set(Vec::new());
             revision.set(revision.wrapping_add(1));
+        })
+    };
+    let on_restart = {
+        let id = id.clone();
+        let csrf = csrf.clone();
+        let agent = agent.clone();
+        let busy = agent_busy.clone();
+        let agent_error = agent_error.clone();
+        let revision = revision.clone();
+        Callback::from(move |_: MouseEvent| {
+            let Some(id) = id.clone() else {
+                return;
+            };
+            if *busy {
+                return;
+            }
+            let message = agent
+                .as_ref()
+                .as_ref()
+                .and_then(|state| {
+                    state
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|row| row.role == "user")
+                        .map(|row| row.content.clone())
+                })
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| "请重新解答本题".to_owned());
+            practice_request_write(&id, "");
+            let request_id = practice_request_id(&id);
+            busy.set(true);
+            agent_error.set(None);
+            let busy = busy.clone();
+            let agent_error = agent_error.clone();
+            let revision = revision.clone();
+            let agent = agent.clone();
+            let csrf = csrf.clone();
+            spawn_local(async move {
+                match post_json(
+                    &format!("{AGENT}/messages"),
+                    &csrf,
+                    &serde_json::json!({"id":id,"message":message,"attachments":[],"request_id":request_id,"fresh":true}),
+                    "新建 AI 解析会话",
+                )
+                .await
+                {
+                    Ok(_) => {
+                        practice_request_write(&id, "");
+                        agent.set(None);
+                        revision.set(revision.wrapping_add(1));
+                    }
+                    Err(message) => agent_error.set(Some(message)),
+                }
+                busy.set(false);
+            });
         })
     };
     let delete_open = use_state(|| false);
@@ -600,6 +843,9 @@ pub(crate) fn use_ai_conversation(
         })
     };
     let state = (*agent).as_ref();
+    let restore_failed = state
+        .and_then(|state| state.error.as_deref())
+        .is_some_and(|error| error.contains("原解析会话无法恢复"));
     let status = state.map(|state| state.status.clone()).unwrap_or_else(|| {
         if *active {
             "loading".to_owned()
@@ -633,6 +879,8 @@ pub(crate) fn use_ai_conversation(
         on_send,
         on_stop,
         on_keydown,
+        restore_failed,
+        on_restart,
         on_ai: show_ai,
         on_original: show_original,
         on_request_delete,

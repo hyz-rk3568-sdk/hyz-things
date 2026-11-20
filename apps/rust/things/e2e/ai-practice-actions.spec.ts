@@ -56,7 +56,8 @@ for (const [prefix, mode, endpoint, module] of [
     await page.route(`**/api/v1/study/${endpoint}/**`, async route => {
       const path = new URL(route.request().url()).pathname;
       let data: unknown = [];
-      if (path.endsWith('/status')) data = prefix === 'analysis' ? {configured:true, model:'fixture',preparing_job_id:null,answer_summary:{answered_count:0,correct_count:0},card_stats:[]} : {configured:true,eligible_cards:20,preparing_job_id:null};
+      if (path.endsWith('/status')) data = prefix === 'analysis' ? {configured:true, model:'fixture',preparing_job_id:null,answer_summary:{answered_count:5,correct_count:3},card_stats:[{card_id:card,category:'方法',source_file:'卡片/cards.md',front_markdown:'方法卡',back_markdown:'方法',answered_count:5,correct_count:3}]} : {configured:true,eligible_cards:20,preparing_job_id:null};
+      else if (path.endsWith('/card-performance')) data=[{card_id:card,category:'方法',card_path:'卡片/cards.md',front:'方法卡',back:'方法',answered_count:5,correct_count:3}];
       else if (path.endsWith('/user-prompt')) data={user_prompt:'',customized:false};
       else if (path.endsWith('/history')) data=[{id:session,correct:10,total:10,answered:10,ended_at_ms:Date.now(),started_at_ms:Date.now(),elapsed_ms:1000,topics:['材料']}];
       else if (path.endsWith('/result')) {
@@ -95,6 +96,13 @@ for (const [prefix, mode, endpoint, module] of [
     await expect(page.getByTestId('ai-practice-agent-page')).toBeVisible();
     await expect(page.getByTestId('ai-practice-agent-dialog')).toHaveCount(0);
     await expect(page.getByTestId('ai-practice-agent-question')).toHaveCount(0);
+    // The AI pane keeps the answer options and stats above the transcript,
+    // matching the question-bank review.
+    const agentQuestion = page.getByTestId('ai-practice-agent-question-content');
+    await expect(agentQuestion).toContainText('A.');
+    await expect(agentQuestion).toContainText('甲');
+    await expect(agentQuestion.getByTestId('ai-practice-agent-answer')).toBeVisible();
+    await expect(agentQuestion.getByTestId('ai-practice-agent-counts')).toContainText('方法卡累计：做对 3 次 · 做错 2 次');
     // The AI panel renders only the conversation; the question belongs to the panes.
     await expect(page.getByTestId('ai-practice-agent-page').getByText('题目 1',{exact:true})).toHaveCount(0);
     for (const header of prefix === 'analysis'
@@ -158,7 +166,8 @@ for (const [prefix, mode, endpoint, module] of [
     await collection.getByTestId('ai-practice-favorite-category').filter({hasText:'方法B'}).click();
     await expect(collection.getByTestId('ai-practice-favorite-item')).toHaveCount(1);
     await expect(collection.getByTestId('ai-practice-favorite-item')).toContainText('题目 2');
-    await collection.getByTestId('ai-practice-favorite-category').filter({hasText:'方法A'}).click();
+    await collection.getByRole('button',{name:/^全部题目/}).click();
+    await expect(collection.getByTestId('ai-practice-favorite-item')).toHaveCount(2);
     await collection.getByRole('button',{name:/题目 1/}).click();
     await expect(page.getByTestId('ai-practice-favorite')).toHaveAttribute('aria-label','取消收藏');
     const openedTab = page.getByTestId('ai-practice-agent-tab');
@@ -167,6 +176,25 @@ for (const [prefix, mode, endpoint, module] of [
     await page.getByTestId('ai-practice-favorite').click();
     await expect.poll(()=>favorites.length).toBe(1);
     expect(favorites[0].question).toBe(1);
+    // The saved scope now holds only question 2. The footer and the reader
+    // both follow that scope instead of the original ten-question paper.
+    const favoriteNav = page.getByTestId(`${prefix}-navigation`);
+    await expect(favoriteNav).toHaveAttribute('data-scope','favorites');
+    await expect(favoriteNav).toContainText('答题卡 · 1/1');
+    await expect(favoriteNav.getByRole('button',{name:'下一题'})).toBeDisabled();
+    await expect(page.getByTestId(`${prefix}-answer-header`)).toContainText('第 2/');
+    // Opening the same paper from history restores the full paper navigation;
+    // the favorite scope only belongs to the favorites entry.
+    await page.getByRole('button',{name:'查看练习记录',exact:true}).click();
+    await expect(page.getByTestId(prefix === 'analysis' ? 'analysis-history' : `${prefix}-history`)).toBeVisible();
+    await page.getByRole('button',{name:'查看原题与解析',exact:true}).click();
+    const answerHeader = page.getByTestId(`${prefix}-answer-header`);
+    await expect(answerHeader).toContainText('第 1/');
+    const restoredNav = page.getByTestId(`${prefix}-navigation`);
+    await expect(restoredNav).not.toHaveAttribute('data-scope','favorites');
+    if (await page.getByTestId('ai-practice-agent-tab').getAttribute('aria-pressed') !== 'true') {
+      await page.getByTestId('ai-practice-agent-tab').click();
+    }
     await page.getByTestId('ai-practice-agent-more').click();
     await page.getByTestId('ai-practice-agent-delete').click();
     const dialog = page.getByTestId('ai-practice-agent-page').getByTestId('ai-practice-agent-delete-dialog');
@@ -182,9 +210,11 @@ for (const [prefix, mode, endpoint, module] of [
     await expect(page.getByTestId('ai-practice-agent-delete-dialog')).toHaveCount(0);
     await expect(page.getByTestId('ai-practice-agent-page')).not.toContainText('为什么这样计算？');
     await expect(page.getByTestId('ai-practice-agent-status')).toHaveText('未生成');
-    const answerHeader = page.getByTestId(`${prefix}-answer-header`);
     await page.getByTestId(`${prefix}-navigation`).getByRole('button', {name: '下一题'}).click();
     await expect(answerHeader).toContainText('第 2/');
+    // No AI transcript exists for this question, so the original answer stays.
+    await expect(page.getByTestId('ai-practice-agent-tab')).toHaveAttribute('aria-pressed', 'false');
+    await page.getByTestId('ai-practice-agent-tab').click();
     await expect(page.getByTestId('ai-practice-agent-tab')).toHaveAttribute('aria-pressed', 'true');
     const messages = await page.getByTestId('ai-practice-agent-messages').boundingBox();
     await page.evaluate(({x, y}) => {
@@ -272,4 +302,40 @@ test('AI practice keeps the reader position and offers jump-to-bottom while stre
   await jump.click();
   await expect(jump).toHaveCount(0);
   await expect.poll(() => log.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop < 2)).toBe(true);
+});
+
+test('an existing AI transcript opens the AI tab instead of the original answer', async ({ page, request }) => {
+  await resetHarness(request);
+  await page.route('**/api/v1/study/ai-practice/favorites', route => route.fulfill({json: []}));
+  await page.route('**/api/v1/study/ai-practice/agent**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/events')) return route.fulfill({status: 204});
+    return route.fulfill({json: {
+      status: 'complete',
+      messages: [{role: 'assistant', content: '上一次的 AI 解析'}],
+      partial: '',
+      error: null,
+    }});
+  });
+  await page.route('**/api/v1/study/logic-judgment/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    let data: unknown = [];
+    if (path.endsWith('/status')) data = {configured:true, eligible_cards:20, preparing_job_id:null};
+    else if (path.endsWith('/user-prompt')) data = {user_prompt:'',customized:false};
+    else if (path.endsWith('/history')) data = [{id:session,correct:1,total:1,answered:1,ended_at_ms:Date.now(),started_at_ms:Date.now(),elapsed_ms:1000,topics:[]}];
+    else if (path.endsWith('/result')) data = {id:session,correct:1,total:1,questions:[{
+      number:1, question:'题目 1', options:['甲','乙','丙','丁'], chosen:0, correct_index:0,
+      explanation:'解析。', skill:'方法', evidence:'材料', card_id:card, card_path:'用户整理/资料分析/增长/cards.md',
+    }]};
+    await route.fulfill({json:data});
+  });
+  await page.goto('/#/study/training');
+  await page.getByTestId('training-mode-logic-judgment').click();
+  await page.getByTestId('logic-history-open').click();
+  await page.getByRole('button',{name:'查看原题与解析',exact:true}).click();
+  await expect(page.getByTestId('ai-practice-agent-tab')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('ai-practice-agent-page')).toContainText('上一次的 AI 解析');
+  await expect(page.getByTestId('logic-review-content')).toHaveCount(0);
+  await page.getByTestId('ai-practice-answer-tab').click();
+  await expect(page.getByTestId('logic-review-content')).toBeVisible();
 });

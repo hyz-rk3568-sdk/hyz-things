@@ -217,6 +217,10 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
     let run = use_state(|| None::<AnalysisRun>);
     let result = use_state(|| None::<AnalysisResult>);
     let current = use_state(|| 0usize);
+    // Questions opened from 我的收藏 navigate the saved list, not the whole run.
+    let favorite_scope = use_state(|| None::<Vec<AiPracticeQuestionId>>);
+    let favorite_index = use_state(|| 0usize);
+    let favorite_runs = use_mut_ref(std::collections::BTreeMap::<String, AnalysisResult>::new);
     let practice_id = result.as_ref().as_ref().map(|score| AiPracticeQuestionId {
         module: AiPracticeModule::DataAnalysis,
         session_id: score.id.clone(),
@@ -228,7 +232,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
             .get((*current).min(score.questions.len().saturating_sub(1)))
             .and_then(|question| question.card_id.clone())
     });
-    let practice = use_ai_practice_review(practice_id, practice_card_id, props.csrf.clone());
+    let practice =
+        use_ai_practice_review(practice_id.clone(), practice_card_id, props.csrf.clone());
     let busy = use_state(|| false);
     let preparing = use_state(|| false);
     let ready_id = use_state(|| None::<String>);
@@ -245,6 +250,83 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
     let controller = use_state(|| None::<String>);
     let clock_offset_ms = use_state(|| 0f64);
     let opened_card = use_state(|| None::<String>);
+    {
+        let current = current.clone();
+        let result = result.clone();
+        let favorite_index = favorite_index.clone();
+        let favorite_scope = favorite_scope.clone();
+        let favorite_runs = favorite_runs.clone();
+        let review_run_id = review_run_id.clone();
+        let reviewing_history = reviewing_history.clone();
+        let history_open = history_open.clone();
+        use_effect_with(
+            (*favorite_index, (*favorite_scope).clone()),
+            move |(position, scope)| {
+                if let Some(id) = scope.as_ref().and_then(|ids| ids.get(*position)).cloned() {
+                    current.set(id.question.min(19));
+                    if let Some(score) = favorite_runs.borrow().get(&id.session_id).cloned() {
+                        review_run_id.set(id.session_id.clone());
+                        reviewing_history.set(true);
+                        result.set(Some(score));
+                    } else {
+                        let cache = favorite_runs.clone();
+                        let result = result.clone();
+                        let review_run_id = review_run_id.clone();
+                        let reviewing_history = reviewing_history.clone();
+                        let history_open = history_open.clone();
+                        spawn_local(async move {
+                            if let Ok(score) = fetch_json_typed::<AnalysisResult>(
+                                &format!("{ANALYSIS_ROOT}/runs/{}/result", id.session_id),
+                                "历史成绩详情",
+                            )
+                            .await
+                            {
+                                cache
+                                    .borrow_mut()
+                                    .insert(id.session_id.clone(), score.clone());
+                                history_open.set(false);
+                                review_run_id.set(id.session_id.clone());
+                                reviewing_history.set(true);
+                                result.set(Some(score));
+                            }
+                        });
+                    }
+                }
+                || ()
+            },
+        );
+    }
+    {
+        let scope = favorite_scope.clone();
+        let index = favorite_index.clone();
+        let result = result.clone();
+        let favorites_open = favorites_open.clone();
+        let history_open = history_open.clone();
+        let practice_id = practice_id.clone();
+        let favorite = practice.favorite;
+        use_effect_with((favorite, practice_id.clone()), move |(favorite, id)| {
+            if *favorite == Some(false) {
+                if let (Some(ids), Some(id)) = (scope.as_ref().cloned(), id.clone()) {
+                    if let Some(position) = ids.iter().position(|item| *item == id) {
+                        let mut next = ids;
+                        next.remove(position);
+                        if next.is_empty() {
+                            scope.set(None);
+                            result.set(None);
+                            favorites_open.set(true);
+                            // The review surface is gone; mount the saved list
+                            // so the empty state keeps its return path.
+                            history_open.set(true);
+                        } else {
+                            index.set(position.min(next.len() - 1));
+                            scope.set(Some(next));
+                        }
+                    }
+                }
+            }
+            || ()
+        });
+    }
     {
         let selected_id = (*opened_card).clone();
         // The source-card preview resolves after the first paint. Re-hydrate so
@@ -467,6 +549,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
         let history = history.clone();
         let reviewing_history = reviewing_history.clone();
         let review_run_id = review_run_id.clone();
+        let favorite_scope = favorite_scope.clone();
+        let favorite_index = favorite_index.clone();
         let clock = clock.clone();
         Callback::from(move |_| {
             if *busy {
@@ -484,6 +568,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
             let history = history.clone();
             let reviewing_history = reviewing_history.clone();
             let review_run_id = review_run_id.clone();
+            let favorite_scope = favorite_scope.clone();
+            let favorite_index = favorite_index.clone();
             let clock = clock.clone();
             spawn_local(async move {
                 let Some(token) = token else {
@@ -505,6 +591,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                     Ok(out) => {
                         reviewing_history.set(false);
                         review_run_id.set(active.id.clone());
+                        favorite_scope.set(None);
+                        favorite_index.set(0);
                         controller.set(None);
                         run.set(None);
                         result.set(Some(out));
@@ -832,6 +920,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
         let ready_id = ready_id.clone();
         let review_run_id = review_run_id.clone();
         let reviewing_history = reviewing_history.clone();
+        let favorite_scope = favorite_scope.clone();
+        let favorite_index = favorite_index.clone();
         Callback::from(move |source_id: String| {
             if *busy {
                 return;
@@ -850,6 +940,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
             let ready_id = ready_id.clone();
             let review_run_id = review_run_id.clone();
             let reviewing_history = reviewing_history.clone();
+            let favorite_scope = favorite_scope.clone();
+            let favorite_index = favorite_index.clone();
             spawn_local(async move {
                 let endpoint = format!("{ANALYSIS_ROOT}/runs/{source_id}/retry");
                 match post_json_response_typed::<_, RetryRun>(
@@ -893,6 +985,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                                 current.set(0);
                                 review_run_id.set(new_id);
                                 reviewing_history.set(false);
+                                favorite_scope.set(None);
+                                favorite_index.set(0);
                                 history_open.set(false);
                                 result.set(None);
                                 run.set(Some(active));
@@ -912,6 +1006,32 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
             return html! {<p class="p-5 text-error" role="alert">{"历史成绩材料或题目数量不正确，无法展示解析。"}</p>};
         }
         let index = (*current).min(19);
+        let favorite_ids = (*favorite_scope).clone();
+        let saved_ids = favorite_ids.as_ref();
+        let review_nav_index = saved_ids
+            .map(|ids| (*favorite_index).min(ids.len().saturating_sub(1)))
+            .unwrap_or(index);
+        let review_nav_current = saved_ids
+            .map(|_| favorite_index.clone())
+            .unwrap_or_else(|| current.clone());
+        let review_nav_markers = saved_ids
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| {
+                        favorite_runs
+                            .borrow()
+                            .get(&id.session_id)
+                            .and_then(|run| {
+                                run.questions.iter().find(|q| q.number == id.question + 1)
+                            })
+                            .and_then(|q| q.chosen.map(|chosen| chosen == q.correct_index))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let review_nav_total = saved_ids.map_or(20, |ids| ids.len());
+        let review_scope_label =
+            saved_ids.map(|ids| format!("收藏 {}/{} · ", review_nav_index + 1, ids.len()));
         let group_index = index / 5;
         let local_index = index % 5;
         let q = score
@@ -977,6 +1097,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                 correct_answer={vec![["A", "B", "C", "D"][q.correct_index].to_owned()]}
                 answer={q.chosen.map(|i| vec![["A", "B", "C", "D"][i].to_owned()])}
                 correct_count={0} wrong_count={0}
+                method_card_counts={Some(practice.method_card_counts.clone())}
                 answer_test_id="ai-practice-agent-answer"
                 counts_test_id="ai-practice-agent-counts"/>
         };
@@ -1059,9 +1180,15 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
         let answer_actions = html! {
             <AiPracticeHeaderControls review={practice.clone()}/>
         };
+        let agent_question = html! {
+            <div class="space-y-4">
+                <div class="grid gap-2">{for review_options.clone()}</div>
+                {answer_stats.clone()}
+            </div>
+        };
         let ai_page = practice.conversation.active.then(|| {
             html! {
-                <AiPracticeAgentPage review={practice.clone()}/>
+                <AiPracticeAgentPage review={practice.clone()} question={Some(agent_question.clone())}/>
             }
         });
         let flashcard_page = if *practice.flashcard_open {
@@ -1087,7 +1214,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                         <button type="button" class="btn btn-ghost btn-sm" data-testid="analysis-exit"
                             onclick={back_from_review}>{if *reviewing_history {"← 返回记录"} else {"← 返回专项"}}</button>
                         <strong class="truncate text-sm">{"综合训练 · 答案解析"}</strong>
-                        <span class="hidden text-xs text-base-content/60 sm:inline">{format!("第 {}/20 题 · 材料 {}/4",index+1,group_index+1)}</span>
+                        <span class="hidden text-xs text-base-content/60 sm:inline">{format!("{}第 {}/20 题 · 材料 {}/4",review_scope_label.clone().unwrap_or_default(),index+1,group_index+1)}</span>
                     </div>
                 }}
                 actions={html! {
@@ -1108,13 +1235,23 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                     }
                 }}
                 content={html! {
-                    <InkOverlay question_index={index} persist_key={format!("{}-workspace-{}",review_id,index)} responsive={true} scroll_linked={true}><TrainingSwipeSurface current={current.clone()} total={score.questions.len()}>
+                    <InkOverlay question_index={index} persist_key={format!("{}-workspace-{}",review_id,index)} responsive={true} scroll_linked={true}><TrainingSwipeSurface current={review_nav_current.clone()} total={review_nav_total}>
                         <AnalysisPanes material={score.materials[group_index].clone()} question={review_question} question_index={index}
                             right_title={format!("第 {}/{} 题 · 材料 {}/{}", index+1, score.questions.len(), group_index+1, score.materials.len())}
                             header_actions={answer_actions} ai_page={ai_page} flashcard_page={flashcard_page}/>
                     </TrainingSwipeSurface></InkOverlay>
                 }}
-                navigation={analysis_navigation(current.clone(),index,&marks,true)}
+                navigation={if favorite_scope.as_ref().is_some() {
+                    favorite_question_navigation(
+                        review_nav_current.clone(),
+                        review_nav_index,
+                        &review_nav_markers,
+                        "analysis-navigation",
+                        "analysis-question-tab",
+                    )
+                } else {
+                    analysis_navigation(current.clone(),index,&marks,true)
+                }}
             />
         };
     }
@@ -1131,6 +1268,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
             let current = current.clone();
             let reviewing_history = reviewing_history.clone();
             let review_run_id = review_run_id.clone();
+            let favorite_scope = favorite_scope.clone();
+            let favorite_index = favorite_index.clone();
             Callback::from(move |(id, index): (String, usize)| {
                 let result = result.clone();
                 let error = error.clone();
@@ -1139,6 +1278,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                 let current = current.clone();
                 let reviewing_history = reviewing_history.clone();
                 let review_run_id = review_run_id.clone();
+                let favorite_scope = favorite_scope.clone();
+                let favorite_index = favorite_index.clone();
                 spawn_local(async move {
                     match fetch_json_typed::<AnalysisResult>(
                         &format!("{ANALYSIS_ROOT}/runs/{id}/result"),
@@ -1152,6 +1293,8 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                             current.set(index.min(value.questions.len().saturating_sub(1)));
                             reviewing_history.set(true);
                             review_run_id.set(id.clone());
+                            favorite_scope.set(None);
+                            favorite_index.set(0);
                             result.set(Some(value));
                         }
                         Err(e) => error.set(Some(e.to_string())),
@@ -1162,7 +1305,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
         if *favorites_open {
             return html! {
                 <AiPracticeFavoritesPage module={AiPracticeModule::DataAnalysis} subject="资料分析"
-                    on_open={Callback::from({let open_result=open_result.clone();let favorites_open=favorites_open.clone(); move |id: AiPracticeQuestionId|{favorites_open.set(false);open_result.emit((id.session_id,id.question));}})}
+                    on_open={Callback::from({let favorites_open=favorites_open.clone();let favorite_scope=favorite_scope.clone();let favorite_index=favorite_index.clone();let current=current.clone();let review_run_id=review_run_id.clone();let reviewing_history=reviewing_history.clone(); move |(ids, position): (Vec<AiPracticeQuestionId>, usize)|{favorites_open.set(false);if let Some(id)=ids.get(position){current.set(id.question.min(19));review_run_id.set(id.session_id.clone());}reviewing_history.set(true);favorite_index.set(position);favorite_scope.set(Some(ids));}})}
                     on_back={Callback::from({let favorites_open=favorites_open.clone(); move |_|favorites_open.set(false)})}/>
             };
         }

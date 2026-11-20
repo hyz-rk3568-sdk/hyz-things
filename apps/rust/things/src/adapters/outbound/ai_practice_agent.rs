@@ -24,6 +24,14 @@ const MAX_OUTPUT: usize = 128 * 1024;
 const ATTACHMENT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_ATTACHMENT_PATH: usize = 1024;
 const MAX_TOOL_DETAIL: usize = 400;
+const RESTORE_FAILED: &str = "restore_failed";
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
 
 fn tool_detail_text(raw: &str) -> String {
     raw.chars()
@@ -34,6 +42,16 @@ fn tool_detail_text(raw: &str) -> String {
         .filter(|character| !character.is_control())
         .take(MAX_TOOL_DETAIL)
         .collect()
+}
+
+/// Resuming a saved thread already carries the question, the reference answer
+/// and the instructions, so a follow-up only adds this turn's input.
+fn follow_up_prompt(message: &str, images: &[String]) -> String {
+    format!(
+        "继续上一轮解题对话。{}{}\n用户问题：{message}",
+        super::ai_prompt::AI_SVG_INSTRUCTIONS,
+        super::ai_prompt::image_path_section(images),
+    )
 }
 
 fn agent_prompt(context: &str, message: &str, images: &[String]) -> String {
@@ -135,12 +153,10 @@ impl SqliteAiPracticeAgent {
         uploads.retain(|_, entry| entry.expires_at > now);
         attachment_ids
             .iter()
-            .map(|attachment| {
-                uploads
-                    .get(attachment)
-                    .filter(|entry| entry.id == *id)
-                    .map(|entry| entry.path.clone())
-                    .ok_or(AiPracticeError::Invalid)
+            .map(|attachment| match uploads.get(attachment) {
+                Some(entry) if entry.id == *id => Ok(entry.path.clone()),
+                Some(_) => Err(AiPracticeError::Invalid),
+                None => Err(AiPracticeError::AttachmentExpired),
             })
             .collect()
     }
@@ -301,6 +317,8 @@ impl AiPracticeAgentPort for SqliteAiPracticeAgent {
         id: &AiPracticeQuestionId,
         message: &str,
         attachments: &[String],
+        request_id: &str,
+        fresh: bool,
     ) -> Result<(), AiPracticeError> {
         let images = self.resolve_attachments(id, attachments).await?;
         let backend = self.backend.clone().ok_or(AiPracticeError::Unavailable)?;
@@ -321,6 +339,24 @@ impl AiPracticeAgentPort for SqliteAiPracticeAgent {
             .map_err(|_| AiPracticeError::Unavailable)?;
         sqlx::query("INSERT INTO ai_practice_agent_threads(module,session_id,question_no,status) VALUES(?,?,?,'idle') ON CONFLICT(module,session_id,question_no) DO NOTHING")
             .bind(module_key(id.module)).bind(&id.session_id).bind(id.question as i64).execute(&mut *tx).await.map_err(|_| AiPracticeError::Unavailable)?;
+        if !request_id.is_empty() {
+            // A resend after a lost response must not add a second user turn.
+            let inserted = sqlx::query("INSERT OR IGNORE INTO ai_practice_agent_requests(module,session_id,question_no,request_id,created_at_ms) VALUES(?,?,?,?,?)")
+                .bind(module_key(id.module)).bind(&id.session_id).bind(id.question as i64)
+                .bind(request_id).bind(now_ms())
+                .execute(&mut *tx).await.map_err(|_| AiPracticeError::Unavailable)?;
+            if inserted.rows_affected() == 0 {
+                tx.commit()
+                    .await
+                    .map_err(|_| AiPracticeError::Unavailable)?;
+                return Ok(());
+            }
+        }
+        if fresh {
+            sqlx::query("UPDATE ai_practice_agent_threads SET thread_id=NULL WHERE module=? AND session_id=? AND question_no=?")
+                .bind(module_key(id.module)).bind(&id.session_id).bind(id.question as i64)
+                .execute(&mut *tx).await.map_err(|_| AiPracticeError::Unavailable)?;
+        }
         let thread: Option<String> = sqlx::query_scalar("SELECT thread_id FROM ai_practice_agent_threads WHERE module=? AND session_id=? AND question_no=?")
             .bind(module_key(id.module)).bind(&id.session_id).bind(id.question as i64).fetch_one(&mut *tx).await.map_err(|_| AiPracticeError::Unavailable)?;
         let changed = sqlx::query("UPDATE ai_practice_agent_threads SET status='running',partial='',error=NULL WHERE module=? AND session_id=? AND question_no=? AND status!='running'")
@@ -343,13 +379,22 @@ impl AiPracticeAgentPort for SqliteAiPracticeAgent {
             let _permit = permit;
             let run = async {
                 let mut cancelled = cancel.subscribe();
+                let resuming = thread.is_some();
                 let mut turn = tokio::select! {
-                    result = tokio::time::timeout(std::time::Duration::from_secs(15), backend.connect(thread.as_deref())) => result.map_err(|_| "Codex connection timed out".to_owned())??,
+                    result = tokio::time::timeout(std::time::Duration::from_secs(15), backend.connect(thread.as_deref())) => match result {
+                        Ok(Ok(turn)) => turn,
+                        _ if resuming => return Err(RESTORE_FAILED.to_owned()),
+                        _ => return Err("Codex connection timed out".to_owned()),
+                    },
                     _ = cancelled.wait_for(|value| *value) => return Err("stopped".to_owned()),
                 };
                 sqlx::query("UPDATE ai_practice_agent_threads SET thread_id=? WHERE module=? AND session_id=? AND question_no=?")
                     .bind(turn.thread_id()).bind(module_key(id.module)).bind(&id.session_id).bind(id.question as i64).execute(&service.pool).await.map_err(|e| e.to_string())?;
-                let prompt = agent_prompt(&context, &message, &images);
+                let prompt = if resuming {
+                    follow_up_prompt(&message, &images)
+                } else {
+                    agent_prompt(&context, &message, &images)
+                };
                 let pool = service.pool.clone();
                 let sink_id = id.clone();
                 let notify = service.streams.clone();
@@ -392,6 +437,13 @@ impl AiPracticeAgentPort for SqliteAiPracticeAgent {
                     ("complete", Some(output), None)
                 }
                 _ if stopped => ("stopped", None, None),
+                // A saved thread can expire on the PC side. Surface it instead of
+                // silently starting over so the reader can approve a new context.
+                Err(error) if error == RESTORE_FAILED => (
+                    "failed",
+                    None,
+                    Some("原解析会话无法恢复，需要确认后新建会话"),
+                ),
                 _ => ("failed", None, Some("解题 Agent 请求失败，请重试")),
             };
             let persist = async {
@@ -443,6 +495,9 @@ impl AiPracticeAgentPort for SqliteAiPracticeAgent {
         sqlx::query("DELETE FROM ai_practice_agent_messages WHERE module=? AND session_id=? AND question_no=?")
             .bind(module_key(id.module)).bind(&id.session_id).bind(id.question as i64)
             .execute(&mut *tx).await.map_err(|_| AiPracticeError::Unavailable)?;
+        sqlx::query("DELETE FROM ai_practice_agent_requests WHERE module=? AND session_id=? AND question_no=?")
+            .bind(module_key(id.module)).bind(&id.session_id).bind(id.question as i64)
+            .execute(&mut *tx).await.map_err(|_| AiPracticeError::Unavailable)?;
         sqlx::query("DELETE FROM ai_practice_agent_threads WHERE module=? AND session_id=? AND question_no=?")
             .bind(module_key(id.module)).bind(&id.session_id).bind(id.question as i64)
             .execute(&mut *tx).await.map_err(|_| AiPracticeError::Unavailable)?;
@@ -481,9 +536,34 @@ mod tests {
     }
 
     #[test]
+    fn follow_up_prompt_carries_only_this_turn() {
+        let prompt = follow_up_prompt("为什么这样算？", &["/tmp/upload/a.png".to_owned()]);
+        assert!(prompt.contains("为什么这样算？"), "{prompt}");
+        assert!(prompt.contains("/tmp/upload/a.png"), "{prompt}");
+        assert!(!prompt.contains("题目数据"), "{prompt}");
+        assert!(!prompt.contains("遇到多栏或双栏排版"), "{prompt}");
+    }
+
+    #[test]
     fn agent_prompt_points_to_ocr_and_uploaded_image_paths() {
         let prompt = agent_prompt("{}", "请解析", &["/tmp/upload/answer.png".to_owned()]);
         assert!(prompt.contains("hyz-image-ocr"), "{prompt}");
         assert!(prompt.contains("/tmp/upload/answer.png"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn expired_attachment_requires_a_reupload() {
+        let pool = SqlitePool::connect_lazy("sqlite::memory:").expect("lazy pool");
+        let agent = SqliteAiPracticeAgent::new(pool, None);
+        let id = AiPracticeQuestionId {
+            module: AiPracticeModule::DataAnalysis,
+            session_id: "session".to_owned(),
+            question: 0,
+        };
+        assert_eq!(
+            agent.resolve_attachments(&id, &["gone".to_owned()]).await,
+            Err(AiPracticeError::AttachmentExpired)
+        );
+        assert_eq!(agent.resolve_attachments(&id, &[]).await, Ok(Vec::new()));
     }
 }

@@ -188,6 +188,11 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
     let busy = use_state(|| false);
     let lock = use_mut_ref(|| false);
     let current = use_state(|| 0usize);
+    // Opening a saved question from 我的收藏 walks that saved list only; the
+    // original exercise keeps its own navigation when opened from history.
+    let favorite_scope = use_state(|| None::<Vec<AiPracticeQuestionId>>);
+    let favorite_index = use_state(|| 0usize);
+    let favorite_runs = use_mut_ref(std::collections::BTreeMap::<String, LogicResult>::new);
     let practice_id = result.as_ref().as_ref().map(|score| AiPracticeQuestionId {
         module: if props.quantitative {
             AiPracticeModule::QuantitativeRelations
@@ -203,7 +208,78 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
             .get((*current).min(score.questions.len().saturating_sub(1)))
             .map(|question| question.card_id.clone())
     });
-    let practice = use_ai_practice_review(practice_id, practice_card_id, props.csrf.clone());
+    let practice =
+        use_ai_practice_review(practice_id.clone(), practice_card_id, props.csrf.clone());
+    {
+        // Resolve the saved question's run lazily and keep it cached so page
+        // turns stay instant even when the favorites span several runs.
+        let current = current.clone();
+        let result = result.clone();
+        let favorite_index = favorite_index.clone();
+        let favorite_scope = favorite_scope.clone();
+        let favorite_runs = favorite_runs.clone();
+        let root = if props.quantitative {
+            "/api/v1/study/quantitative-relations"
+        } else {
+            "/api/v1/study/logic-judgment"
+        };
+        use_effect_with(
+            (*favorite_index, (*favorite_scope).clone()),
+            move |(position, scope)| {
+                if let Some(id) = scope.as_ref().and_then(|ids| ids.get(*position)).cloned() {
+                    current.set(id.question);
+                    if let Some(score) = favorite_runs.borrow().get(&id.session_id).cloned() {
+                        result.set(Some(score));
+                    } else {
+                        let cache = favorite_runs.clone();
+                        let result = result.clone();
+                        spawn_local(async move {
+                            if let Ok(score) = read_drill_result(root, &id.session_id).await {
+                                cache
+                                    .borrow_mut()
+                                    .insert(id.session_id.clone(), score.clone());
+                                result.set(Some(score));
+                            }
+                        });
+                    }
+                }
+                || ()
+            },
+        );
+    }
+    {
+        // Un-favoriting the open question removes it from the saved scope at
+        // once; removing the last one returns to the now-empty favorites list.
+        let scope = favorite_scope.clone();
+        let index = favorite_index.clone();
+        let result = result.clone();
+        let favorites_open = favorites_open.clone();
+        let history_forced = history_forced.clone();
+        let practice_id = practice_id.clone();
+        let favorite = practice.favorite;
+        use_effect_with((favorite, practice_id.clone()), move |(favorite, id)| {
+            if *favorite == Some(false) {
+                if let (Some(ids), Some(id)) = (scope.as_ref().cloned(), id.clone()) {
+                    if let Some(position) = ids.iter().position(|item| *item == id) {
+                        let mut next = ids;
+                        next.remove(position);
+                        if next.is_empty() {
+                            scope.set(None);
+                            result.set(None);
+                            favorites_open.set(true);
+                            // The review surface is gone; mount the saved list
+                            // so the empty state keeps its return path.
+                            history_forced.set(true);
+                        } else {
+                            index.set(position.min(next.len() - 1));
+                            scope.set(Some(next));
+                        }
+                    }
+                }
+            }
+            || ()
+        });
+    }
     let reload = use_state(|| 0u32);
     let clock = use_state(Date::now);
     let offset = use_state(|| 0f64);
@@ -368,7 +444,21 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
     }
     let action = {
         let activity_job = activity_job.clone();
-        let (run, result, job, error, busy, lock, current, reload, offset, prompt, history_forced) = (
+        let (
+            run,
+            result,
+            job,
+            error,
+            busy,
+            lock,
+            current,
+            reload,
+            offset,
+            prompt,
+            history_forced,
+            favorite_scope,
+            favorite_index,
+        ) = (
             run.clone(),
             result.clone(),
             job.clone(),
@@ -380,6 +470,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
             offset.clone(),
             prompt.clone(),
             history_forced.clone(),
+            favorite_scope.clone(),
+            favorite_index.clone(),
         );
         let csrf = props.csrf.clone();
         let study_clock = study_clock.clone();
@@ -403,6 +495,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                 prompt,
                 csrf,
                 history_forced,
+                favorite_scope,
+                favorite_index,
             ) = (
                 run.clone(),
                 result.clone(),
@@ -416,6 +510,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                 prompt.clone(),
                 csrf.clone(),
                 history_forced.clone(),
+                favorite_scope.clone(),
+                favorite_index.clone(),
             );
             let study_clock = study_clock.clone();
             let activity_job = activity_job.clone();
@@ -423,6 +519,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                 let outcome = async {
                     match command {
                         LogicAction::Prepare => {
+                            favorite_scope.set(None);
+                            favorite_index.set(0);
                             let task: PrepareTask = post_json_response(
                                 &format!("{root}/prepare"),
                                 &csrf,
@@ -435,6 +533,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                         }
                         LogicAction::Open(id) => {
                             history_forced.set(false);
+                            favorite_scope.set(None);
+                            favorite_index.set(0);
                             let active = enter_drill_run(root, seconds, &id, &csrf).await?;
                             activity_job.set(None);
                             if active.status == "submitted" {
@@ -501,6 +601,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                         }
                         LogicAction::Result(id, index) => {
                             history_forced.set(false);
+                            favorite_scope.set(None);
+                            favorite_index.set(0);
                             let score = read_drill_result(root, &id).await?;
                             current.set(index.min(score.questions.len().saturating_sub(1)));
                             result.set(Some(score));
@@ -508,6 +610,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                         }
                         LogicAction::Retry(id) => {
                             history_forced.set(false);
+                            favorite_scope.set(None);
+                            favorite_index.set(0);
                             let retry: LogicRetry = post_json_response(
                                 &format!("{root}/runs/{id}/retry"),
                                 &csrf,
@@ -546,6 +650,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                             prompt.set(settings.user_prompt);
                         }
                         LogicAction::Back => {
+                            favorite_scope.set(None);
+                            favorite_index.set(0);
                             run.set(None);
                             result.set(None);
                             reload.set(*reload + 1);
@@ -694,6 +800,40 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
     }
     if let Some(score) = result.as_ref().filter(|_| !*history_forced) {
         let index = (*current).min(score.questions.len().saturating_sub(1));
+        let favorite_ids = (*favorite_scope).clone();
+        let saved_ids = favorite_ids.as_ref();
+        let review_nav_index = saved_ids
+            .map(|ids| (*favorite_index).min(ids.len().saturating_sub(1)))
+            .unwrap_or(index);
+        let review_nav_current = saved_ids
+            .map(|_| favorite_index.clone())
+            .unwrap_or_else(|| current.clone());
+        let review_nav_markers = saved_ids
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| {
+                        favorite_runs
+                            .borrow()
+                            .get(&id.session_id)
+                            .and_then(|run| run.questions.get(id.question))
+                            .and_then(|question| {
+                                question
+                                    .chosen
+                                    .map(|chosen| chosen == question.correct_index)
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                score
+                    .questions
+                    .iter()
+                    .map(|q| q.chosen.map(|chosen| chosen == q.correct_index))
+                    .collect::<Vec<_>>()
+            });
+        let review_nav_total = saved_ids.map_or(score.questions.len(), |ids| ids.len());
+        let review_scope_label =
+            saved_ids.map(|ids| format!("收藏 {}/{} · ", review_nav_index + 1, ids.len()));
         let review_elapsed_seconds = history
             .iter()
             .find(|entry| entry.id == score.id)
@@ -752,15 +892,22 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                 correct_answer={vec![((b'A' + q.correct_index as u8) as char).to_string()]}
                 answer={q.chosen.map(|i| vec![((b'A' + i as u8) as char).to_string()])}
                 correct_count={0} wrong_count={0}
+                method_card_counts={Some(practice.method_card_counts.clone())}
                 answer_test_id="ai-practice-agent-answer"
                 counts_test_id="ai-practice-agent-counts"/>
         };
         let answer_actions = html! {
             <AiPracticeHeaderControls review={practice.clone()}/>
         };
+        let agent_question = html! {
+            <div class="space-y-4">
+                <div class="grid gap-2">{for review_options.clone()}</div>
+                {answer_stats.clone()}
+            </div>
+        };
         let ai_page = practice.conversation.active.then(|| {
             html! {
-                <AiPracticeAgentPage review={practice.clone()}/>
+                <AiPracticeAgentPage review={practice.clone()} question={Some(agent_question.clone())}/>
             }
         });
         let flashcard_page = if *practice.flashcard_open {
@@ -797,9 +944,9 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                 }}
                 notices={alert}
                 content={html! {
-                    <TrainingSwipeSurface current={current.clone()} total={score.questions.len()}><InkOverlay question_index={index} responsive={true} scroll_linked={true} persist_key={format!("{prefix}-{}-{index}",score.id)}>
+                    <TrainingSwipeSurface current={review_nav_current.clone()} total={review_nav_total}><InkOverlay question_index={index} responsive={true} scroll_linked={true} persist_key={format!("{prefix}-{}-{index}",score.id)}>
                         <LogicScrollPane prefix={prefix} question_index={index} status={grade}
-                            right_title={format!("第 {}/{} 题 · {}", index+1, score.questions.len(), grade)}
+                            right_title={format!("{}第 {}/{} 题 · {}", review_scope_label.clone().unwrap_or_default(), index+1, score.questions.len(), grade)}
                             header_actions={answer_actions} ai_page={ai_page} flashcard_page={flashcard_page}
                             question={html! {
                                 <div class="study-markdown whitespace-pre-wrap break-words text-base font-normal leading-8" data-testid={format!("{prefix}-question")}>
@@ -819,15 +966,25 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                         />
                     </InkOverlay></TrainingSwipeSurface>
                 }}
-                navigation={question_navigation(
-                    current.clone(),
-                    index,
-                    &score.questions.iter().map(|q| q.chosen.map(|chosen| chosen == q.correct_index)).collect::<Vec<_>>(),
-                    true,
-                    None,
-                    if prefix == "logic" { "logic-navigation" } else { "quant-navigation" },
-                    if prefix == "logic" { "logic-question-tab" } else { "quant-question-tab" },
-                )}
+                navigation={if favorite_scope.as_ref().is_some() {
+                    favorite_question_navigation(
+                        review_nav_current.clone(),
+                        review_nav_index,
+                        &review_nav_markers,
+                        if prefix == "logic" { "logic-navigation" } else { "quant-navigation" },
+                        if prefix == "logic" { "logic-question-tab" } else { "quant-question-tab" },
+                    )
+                } else {
+                    question_navigation(
+                        current.clone(),
+                        index,
+                        &score.questions.iter().map(|q| q.chosen.map(|chosen| chosen == q.correct_index)).collect::<Vec<_>>(),
+                        true,
+                        None,
+                        if prefix == "logic" { "logic-navigation" } else { "quant-navigation" },
+                        if prefix == "logic" { "logic-question-tab" } else { "quant-question-tab" },
+                    )
+                }}
             />
         };
     }
@@ -840,7 +997,7 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
         if *favorites_open {
             return html! {
                 <AiPracticeFavoritesPage module={favorites_module} subject={subject}
-                    on_open={Callback::from({let action=action.clone();let favorites_open=favorites_open.clone(); move |id: hyz_things::domain::ai_practice::AiPracticeQuestionId|{favorites_open.set(false);action.emit(LogicAction::Result(id.session_id,id.question));}})}
+                    on_open={Callback::from({let favorites_open=favorites_open.clone();let favorite_scope=favorite_scope.clone();let favorite_index=favorite_index.clone();let current=current.clone();let history_forced=history_forced.clone();let history_open=history_open.clone(); move |(ids, position): (Vec<AiPracticeQuestionId>, usize)|{history_forced.set(false);history_open.set(false);favorites_open.set(false);if let Some(id)=ids.get(position){current.set(id.question);}favorite_index.set(position);favorite_scope.set(Some(ids));}})}
                     on_back={Callback::from({let favorites_open=favorites_open.clone(); move |_|favorites_open.set(false)})}/>
             };
         }

@@ -18,6 +18,9 @@
   --color-error-content: #ffffff;
 }
 @source "../src/web/**/*.rs";
+/* Browser tests only reference runtime classes; scanning them would emit
+   unused daisyUI components and make spec edits invalidate the cached CSS. */
+@source not "../e2e/**";
 
 @layer base {
   :root {

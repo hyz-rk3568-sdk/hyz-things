@@ -103,3 +103,33 @@ test('three modules persist favorite tags and independent Agent conversations', 
   expect(afterTwo.messages.filter((entry:any)=>!entry.tool)).toHaveLength(4);
   expect(afterTwo.messages.filter((entry:any)=>entry.tool)).toHaveLength(2);
 });
+
+test('follow-ups resume the saved thread and repeated request ids stay idempotent', async ({ page, request }) => {
+  await loginAsAdmin(page);
+  const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as {sessions:string[],card:string};
+  const csrf = (await (await page.request.get('/api/v1/panel')).json()).csrf_token as string;
+  const headers = {Origin:webOrigin,'X-HYZ-CSRF':csrf};
+  const id = {module:'data_analysis',session_id:seed.sessions[0],question:0};
+  const root = '/api/v1/study/ai-practice';
+  const query = new URLSearchParams({module:'data_analysis',session_id:seed.sessions[0],question:'0'}).toString();
+  expect((await page.request.post(`${root}/agent/messages`,{headers,data:{id,message:'请解答本题',request_id:'req-first'}})).status()).toBe(200);
+  await expect.poll(async()=> (await (await page.request.get(`${root}/agent?${query}`)).json()).status).toBe('complete');
+  // The same request id after a lost response must not add a second turn.
+  expect((await page.request.post(`${root}/agent/messages`,{headers,data:{id,message:'请解答本题',request_id:'req-first'}})).status()).toBe(200);
+  let state = await (await page.request.get(`${root}/agent?${query}`)).json();
+  expect(state.messages.filter((entry:any)=>entry.role==='user')).toHaveLength(1);
+  expect((await page.request.post(`${root}/agent/messages`,{headers,data:{id,message:'为什么？',request_id:'req-second'}})).status()).toBe(200);
+  await expect.poll(async()=> (await (await page.request.get(`${root}/agent?${query}`)).json()).messages.filter((entry:any)=>!entry.tool).length).toBe(4);
+  // A confirmed restart clears the saved thread and supplies the question again.
+  expect((await page.request.post(`${root}/agent/messages`,{headers,data:{id,message:'重新开始',request_id:'req-third',fresh:true}})).status()).toBe(200);
+  await expect.poll(async()=> (await (await page.request.get(`${root}/agent?${query}`)).json()).messages.filter((entry:any)=>!entry.tool).length).toBe(6);
+  const prompts = await (await request.get(`${harnessOrigin}/ai-practice-prompts`)).json() as string[];
+  expect(prompts).toHaveLength(3);
+  expect(prompts[0]).toContain('题目数据');
+  expect(prompts[0]).toContain('共享统计材料');
+  expect(prompts[1]).not.toContain('题目数据');
+  expect(prompts[1]).not.toContain('共享统计材料');
+  expect(prompts[1]).toContain('为什么？');
+  expect(prompts[2]).toContain('题目数据');
+  expect(prompts[2]).toContain('重新开始');
+});

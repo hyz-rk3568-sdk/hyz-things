@@ -7,6 +7,8 @@ pub enum AiPracticeError {
     NotFound,
     Busy,
     Unavailable,
+    /// A temp upload id is unknown or past its TTL; the reader must upload it again.
+    AttachmentExpired,
 }
 
 #[async_trait::async_trait]
@@ -95,6 +97,8 @@ pub trait AiPracticeAgentPort: Send + Sync {
         id: &AiPracticeQuestionId,
         message: &str,
         attachments: &[String],
+        request_id: &str,
+        fresh: bool,
     ) -> Result<(), AiPracticeError>;
     async fn stop(&self, id: &AiPracticeQuestionId) -> Result<(), AiPracticeError>;
     async fn delete(&self, id: &AiPracticeQuestionId) -> Result<(), AiPracticeError>;
@@ -133,12 +137,18 @@ impl AiPracticeAgent {
         id: &AiPracticeQuestionId,
         message: &str,
         attachments: &[String],
+        request_id: &str,
+        fresh: bool,
     ) -> Result<(), AiPracticeError> {
         let message = message.trim();
         if !id.is_valid()
             || (message.is_empty() && attachments.is_empty())
             || message.len() > 8000
             || attachments.len() > 3
+            || request_id.len() > 128
+            || !request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         {
             return Err(AiPracticeError::Invalid);
         }
@@ -147,7 +157,9 @@ impl AiPracticeAgent {
         } else {
             message
         };
-        self.port.send(id, message, attachments).await
+        self.port
+            .send(id, message, attachments, request_id, fresh)
+            .await
     }
     pub async fn stop(&self, id: &AiPracticeQuestionId) -> Result<(), AiPracticeError> {
         if !id.is_valid() {
@@ -213,6 +225,8 @@ mod agent_tests {
             id: &AiPracticeQuestionId,
             message: &str,
             _: &[String],
+            _: &str,
+            _: bool,
         ) -> Result<(), AiPracticeError> {
             self.0.lock().unwrap().push((id.clone(), message.into()));
             Ok(())
@@ -236,7 +250,7 @@ mod agent_tests {
             session_id: "019a31b7-8c42-7c16-a6d1-0c1f0f34c821".into(),
             question: 0,
         };
-        app.send(&id, "请解题", &[]).await.unwrap();
+        app.send(&id, "请解题", &[], "req-1", false).await.unwrap();
         assert_eq!(app.state(&id).await.unwrap().messages[0].content, "请解题");
         let mut other = id.clone();
         other.question = 1;
@@ -252,8 +266,10 @@ mod agent_tests {
         };
         let mut other = id.clone();
         other.question = 1;
-        app.send(&id, "请解题", &[]).await.unwrap();
-        app.send(&other, "另一题", &[]).await.unwrap();
+        app.send(&id, "请解题", &[], "req-1", false).await.unwrap();
+        app.send(&other, "另一题", &[], "req-2", false)
+            .await
+            .unwrap();
         app.delete(&id).await.unwrap();
         assert!(app.state(&id).await.unwrap().messages.is_empty());
         assert_eq!(
@@ -269,7 +285,9 @@ mod agent_tests {
             session_id: "019a31b7-8c42-7c16-a6d1-0c1f0f34c821".into(),
             question: 0,
         };
-        app.send(&id, "", &["attachment".into()]).await.unwrap();
+        app.send(&id, "", &["attachment".into()], "req-3", false)
+            .await
+            .unwrap();
         assert_eq!(
             app.state(&id).await.unwrap().messages[0].content,
             "请解析图片并说明思路"

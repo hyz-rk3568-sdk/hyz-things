@@ -252,6 +252,8 @@ impl hyz_things::application::ai_practice::AiPracticeAgentPort for Fake {
         id: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
         message: &str,
         _: &[String],
+        _: &str,
+        _: bool,
     ) -> Result<(), hyz_things::application::ai_practice::AiPracticeError> {
         self.ai_messages
             .lock()

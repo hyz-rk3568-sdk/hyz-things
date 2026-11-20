@@ -243,6 +243,17 @@ pub(crate) fn study_goal_bars(props: &StudyGoalBarsProps) -> Html {
         .unwrap_or(0);
     let today_questions = status.as_ref().map(|s| s.today_questions).unwrap_or(0);
     let hours = |ms: i64| format!("{:.1}", ms as f64 / 3_600_000.0);
+    // The paid clock advances every second; show it precisely instead of
+    // rounding the day to a tenth of an hour.
+    let clock_text = |ms: i64| {
+        let seconds = ms.max(0) / 1_000;
+        format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3_600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    };
     let open = use_state(|| false);
     let csrf = clock
         .as_ref()
@@ -269,7 +280,7 @@ pub(crate) fn study_goal_bars(props: &StudyGoalBarsProps) -> Html {
             <div data-testid="study-goal-time">
                 <div class="training-progress-label flex items-baseline justify-between gap-2 text-base-content/60">
                     <span class="sm:hidden">{"时长"}</span><span class="hidden sm:inline">{"今日时长"}</span>
-                    <span class="tabular-nums" data-testid="study-goal-time-value">{format!("{}/{}h", hours(today_ms), hours(goals.daily_study_ms))}</span>
+                    <span class="tabular-nums" data-testid="study-goal-time-value">{format!("{} / {}h", clock_text(today_ms), hours(goals.daily_study_ms))}</span>
                 </div>
                 <progress class="progress training-progress-track progress-primary study-goal-bar mt-0.5" max={goals.daily_study_ms.max(1).to_string()}
                     value={today_ms.max(0).to_string()} aria-label="今日学习时长进度"/>

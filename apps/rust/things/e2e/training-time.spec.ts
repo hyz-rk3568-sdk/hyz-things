@@ -118,6 +118,8 @@ test("goal bars open embedded statistics without leaving the page",async({page})
   await expect(bars).toBeVisible();
   await expect(page.getByTestId('study-goal-questions')).toContainText('今日刷题');
   await expect(page.getByTestId('study-goal-time')).toContainText('今日时长');
+  // The paid clock shows hours, minutes and seconds against the hour goal.
+  await expect(page.getByTestId('study-goal-time-value')).toHaveText(/^01:00:\d{2} \/ \d+\.\dh$/);
   await bars.click();
   await expect(page.getByTestId('study-goal-sheet')).toBeVisible();
   await expect(page.getByTestId('study-goal-sheet').getByTestId('study-goals')).toBeVisible();

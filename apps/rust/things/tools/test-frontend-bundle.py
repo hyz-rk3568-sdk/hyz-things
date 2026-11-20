@@ -168,14 +168,14 @@ class FrontendBundleTests(unittest.TestCase):
         self.assertNotIn("cargo run", self.build_calls())
 
 
-    def test_tailwind_scanned_test_sources_invalidate_reuse(self):
+    def test_tailwind_excluded_test_sources_do_not_invalidate_reuse(self):
         test_source = self.package / "e2e/example.spec.ts"
         test_source.parent.mkdir()
-        test_source.write_text('const classes = "bg-purple-950";')
+        test_source.write_text('expect(page).toHaveClass("bg-purple-950");')
         self.run_script()
-        test_source.write_text('const classes = "bg-cyan-800";')
+        test_source.write_text('expect(page).toHaveClass("bg-cyan-800");')
         self.run_script()
-        self.assertEqual(self.build_calls().count("trunk build"), 2)
+        self.assertEqual(self.build_calls().count("trunk build"), 1)
 
 
     def test_identical_rebuilt_archive_preserves_mtime(self):

@@ -44,6 +44,8 @@ pub(crate) struct ReviewAnswerStatsProps {
     pub wrong_count: usize,
     pub answer_test_id: &'static str,
     pub counts_test_id: &'static str,
+    #[prop_or_default]
+    pub method_card_counts: Option<String>,
 }
 
 #[function_component(ReviewAnswerStats)]
@@ -58,8 +60,8 @@ pub(crate) fn review_answer_stats(props: &ReviewAnswerStatsProps) -> Html {
                 {if props.correct_answer.is_empty() {"暂无可靠答案".into()} else {props.correct_answer.join("、")}}
             </p>
             <p class="mt-2 text-sm text-base-content/60" data-testid={props.counts_test_id}
-                data-correct={props.correct_count.to_string()} data-wrong={props.wrong_count.to_string()}>
-                {format!("本题累计：做对 {} 次 · 做错 {} 次", props.correct_count, props.wrong_count)}
+                data-correct={props.method_card_counts.is_none().then(|| props.correct_count.to_string())} data-wrong={props.method_card_counts.is_none().then(|| props.wrong_count.to_string())}>
+                {props.method_card_counts.clone().unwrap_or_else(|| format!("本题累计：做对 {} 次 · 做错 {} 次", props.correct_count, props.wrong_count))}
             </p>
         </section>
     }

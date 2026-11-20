@@ -14,8 +14,16 @@ fn module_name(id: &str) -> &'static str {
         _ => "其他",
     }
 }
-fn hours(ms: i64) -> String {
-    format!("{:.1} 小时", ms as f64 / 3_600_000.0)
+/// Stored durations are millisecond-exact; keep the day cards readable to the
+/// second like the live header bars.
+fn clock_text(ms: i64) -> String {
+    let seconds = ms.max(0) / 1_000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 fn minutes(ms: i64) -> String {
     format!("{} 分钟", ms / 60_000)
@@ -255,7 +263,7 @@ pub(crate) fn study_statistics_body(props: &StudyStatisticsProps) -> Html {
                             <progress class="progress progress-primary mt-1 block h-2 w-full" max={question_target.max(1).to_string()}
                                 value={count.max(0).to_string()} aria-label={format!("{}刷题进度",label)}/>
                             <p class="mt-1 text-[11px] opacity-60">{format!("/ {question_target} 题")}</p>
-                            <div class="mt-2 flex justify-between text-xs"><span>{"时长"}</span><span>{format!("{} / {:.1} 小时",hours(ms),time_target as f64/3_600_000.0)}</span></div>
+                            <div class="mt-2 flex justify-between text-xs"><span>{"时长"}</span><span>{format!("{} / {:.1} 小时",clock_text(ms),time_target as f64/3_600_000.0)}</span></div>
                             <progress class="progress progress-primary mt-1 block h-2 w-full" max={time_target.max(1).to_string()}
                                 value={ms.max(0).to_string()} aria-label={format!("{}学习时长进度",label)}/>
                         </div>}

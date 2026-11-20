@@ -10,6 +10,7 @@ const FAVORITES: &str = "/api/v1/study/ai-practice/favorites";
 #[derive(Clone, PartialEq)]
 pub(crate) struct AiPracticeReview {
     pub conversation: AiConversation,
+    pub method_card_counts: String,
     pub favorite: Option<bool>,
     pub favorite_busy: bool,
     pub favorite_error: Option<String>,
@@ -31,7 +32,69 @@ pub(crate) fn use_ai_practice_review(
     csrf: String,
 ) -> AiPracticeReview {
     let conversation = use_ai_conversation(id.clone(), csrf.clone());
-    let favorite = use_state(|| None::<bool>);
+    let counts = use_state(|| None::<(AiPracticeQuestionId, String)>);
+    {
+        let counts = counts.clone();
+        let key = (id.clone(), card_id.clone());
+        use_effect_with(key, move |(id, card_id)| {
+            let alive = Rc::new(Cell::new(true));
+            if let Some(id) = id.clone() {
+                let pending = alive.clone();
+                let counts = counts.clone();
+                let card_id = card_id.clone();
+                spawn_local(async move {
+                    let text = if let Some(card_id) = card_id {
+                        let (url, field) = match id.module {
+                            AiPracticeModule::DataAnalysis => {
+                                ("/api/v1/study/data-analysis/status", Some("card_stats"))
+                            }
+                            AiPracticeModule::LogicJudgment => {
+                                ("/api/v1/study/logic-judgment/card-performance", None)
+                            }
+                            AiPracticeModule::QuantitativeRelations => (
+                                "/api/v1/study/quantitative-relations/card-performance",
+                                None,
+                            ),
+                        };
+                        let response = fetch_json::<serde_json::Value>(url, "方法卡统计").await;
+                        let values = response.ok().and_then(|value| {
+                            let entries = match field {
+                                Some(field) => value.get(field)?.as_array()?,
+                                None => value.as_array()?,
+                            };
+                            let card = entries.iter().find(|entry| {
+                                entry.get("card_id").and_then(|value| value.as_str())
+                                    == Some(card_id.as_str())
+                            })?;
+                            let answered = card.get("answered_count")?.as_u64()?;
+                            let correct = card.get("correct_count")?.as_u64()?;
+                            Some((correct, answered.checked_sub(correct)?))
+                        });
+                        values
+                            .map(|(correct, wrong)| {
+                                format!("方法卡累计：做对 {correct} 次 · 做错 {wrong} 次")
+                            })
+                            .unwrap_or_else(|| "方法卡累计：统计暂不可用".to_owned())
+                    } else {
+                        "方法卡累计：未关联方法卡".to_owned()
+                    };
+                    if pending.get() {
+                        counts.set(Some((id, text)));
+                    }
+                });
+            }
+            move || alive.set(false)
+        });
+    }
+    let method_card_counts = counts
+        .as_ref()
+        .as_ref()
+        .filter(|(source, _)| Some(source) == id.as_ref())
+        .map(|(_, text)| text.clone())
+        .unwrap_or_else(|| "方法卡累计：正在加载".to_owned());
+    // Keep the question alongside the tag so a stale value from the previous
+    // question can never prune the newly opened favorite.
+    let favorite_state = use_state(|| None::<(AiPracticeQuestionId, bool)>);
     let favorite_busy = use_state(|| false);
     let favorite_error = use_state(|| None::<String>);
     let flashcard = use_state(|| None::<FavoritePreview>);
@@ -39,17 +102,19 @@ pub(crate) fn use_ai_practice_review(
     let flashcard_open = use_state(|| false);
     let flashcard_revision = use_state(|| 0_u64);
     {
-        let favorite = favorite.clone();
+        let favorite_state = favorite_state.clone();
         let favorite_error = favorite_error.clone();
         use_effect_with(id.clone(), move |id| {
-            favorite.set(None);
+            favorite_state.set(None);
             favorite_error.set(None);
             let alive = Rc::new(Cell::new(true));
             if let Some(id) = id.clone() {
                 let pending = alive.clone();
                 spawn_local(async move {
                     match fetch_json::<Vec<AiPracticeQuestionId>>(FAVORITES, "练习收藏").await {
-                        Ok(items) if pending.get() => favorite.set(Some(items.contains(&id))),
+                        Ok(items) if pending.get() => {
+                            favorite_state.set(Some((id.clone(), items.contains(&id))))
+                        }
                         // A background read failure leaves the state unknown; headers stay compact.
                         _ => {}
                     }
@@ -95,11 +160,16 @@ pub(crate) fn use_ai_practice_review(
     let toggle_favorite = {
         let id = id.clone();
         let csrf = csrf.clone();
-        let favorite = favorite.clone();
+        let favorite_state = favorite_state.clone();
         let busy = favorite_busy.clone();
         let favorite_error = favorite_error.clone();
         Callback::from(move |_| {
-            let (Some(id), Some(current)) = (id.clone(), *favorite) else {
+            let current = favorite_state
+                .as_ref()
+                .as_ref()
+                .filter(|(source, _)| Some(source) == id.as_ref())
+                .map(|(_, favorite)| *favorite);
+            let (Some(id), Some(current)) = (id.clone(), current) else {
                 return;
             };
             if *busy {
@@ -107,14 +177,14 @@ pub(crate) fn use_ai_practice_review(
             }
             busy.set(true);
             favorite_error.set(None);
-            let favorite = favorite.clone();
+            let favorite_state = favorite_state.clone();
             let busy = busy.clone();
             let favorite_error = favorite_error.clone();
             let csrf = csrf.clone();
             spawn_local(async move {
                 let body = serde_json::json!({"id":id,"favorite":!current});
                 match post_json(FAVORITES, &csrf, &body, "练习收藏").await {
-                    Ok(_) => favorite.set(Some(!current)),
+                    Ok(_) => favorite_state.set(Some((id.clone(), !current))),
                     Err(message) => favorite_error.set(Some(message)),
                 }
                 busy.set(false);
@@ -134,8 +204,13 @@ pub(crate) fn use_ai_practice_review(
         Callback::from(move |_| revision.set(*revision + 1))
     };
     AiPracticeReview {
+        method_card_counts,
         conversation,
-        favorite: *favorite,
+        favorite: favorite_state
+            .as_ref()
+            .as_ref()
+            .filter(|(source, _)| Some(source) == id.as_ref())
+            .map(|(_, favorite)| *favorite),
         favorite_busy: *favorite_busy,
         favorite_error: (*favorite_error).clone(),
         flashcard: (*flashcard).clone(),
@@ -189,6 +264,10 @@ pub(crate) fn ai_practice_header_controls(props: &AiPracticeHeaderControlsProps)
 #[derive(Properties, PartialEq)]
 pub(crate) struct AiPracticeAgentPageProps {
     pub review: AiPracticeReview,
+    /// Answer options and attempt stats shown above the transcript, matching
+    /// the question-bank review pane.
+    #[prop_or_default]
+    pub question: Option<Html>,
 }
 
 #[function_component(AiPracticeAgentPage)]
@@ -198,6 +277,21 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
     let has_messages = !conversation.messages.is_empty();
     let status = ai_conversation_status_label(Some(conversation.status.as_str()), running);
     let scroller = use_node_ref();
+    let input_ref = use_node_ref();
+    {
+        let input_ref = input_ref.clone();
+        use_effect_with(conversation.draft.clone(), move |_| {
+            if let Some(input) = input_ref.cast::<web_sys::HtmlTextAreaElement>() {
+                let _ = input.style().set_property("height", "auto");
+                let _ = input.style().set_property(
+                    "height",
+                    &format!("{}px", input.scroll_height().clamp(24, 160)),
+                );
+            }
+            || ()
+        });
+    }
+    let restart_confirm = use_state(|| false);
     let reset = conversation.messages.is_empty() && conversation.partial.is_empty();
     let (new_content, on_messages_scroll, scroll_to_bottom, _follow_now) = use_follow_bottom(
         scroller.clone(),
@@ -226,7 +320,7 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
                     onclick={scroll_to_bottom.clone()}>{"↓"}</button>
             }
             {ai_composer(AiComposer {
-                id: "ai-practice-agent-input", input_ref: NodeRef::default(),
+                id: "ai-practice-agent-input", input_ref: input_ref.clone(),
                 compose_testid: "ai-practice-agent-compose",
                 input_testid: "ai-practice-agent-input-field",
                 button_testid: if running {"ai-practice-agent-stop"} else {"ai-practice-agent-send"},
@@ -275,11 +369,35 @@ pub(crate) fn ai_practice_agent_page(props: &AiPracticeAgentPageProps) -> Html {
     };
     html! {
         <AiReviewPanel section_test_id="ai-practice-agent-page" messages_test_id="ai-practice-agent-messages"
+            question_test_id={Some(AttrValue::from("ai-practice-agent-question-content"))}
             status_test_id="ai-practice-agent-status"
             messages_ref={scroller} on_messages_scroll={on_messages_scroll}
+            question={props.question.clone()}
             title="AI 解析与追问" status={status} composer={composer} overlay={overlay}>
             if let Some(message) = conversation.error.as_ref() {
                 <p class="text-sm text-error" role="alert">{message.clone()}</p>
+            }
+            if conversation.restore_failed {
+                <section class="rounded-box border border-warning/40 bg-warning/10 p-3 text-sm"
+                    data-testid="ai-practice-agent-restore">
+                    <p>{"原解析会话已无法恢复。新建会话会重新发送完整题目，之前的对话不会保留。"}</p>
+                    if *restart_confirm {
+                        <p class="mt-2">{"确认用当前题目重新开始解析？"}</p>
+                        <div class="mt-2 flex gap-2">
+                            <button type="button" class="btn btn-warning btn-sm"
+                                data-testid="ai-practice-agent-restart-confirm"
+                                disabled={conversation.busy}
+                                onclick={conversation.on_restart.clone()}>{"确认新建"}</button>
+                            <button type="button" class="btn btn-ghost btn-sm"
+                                data-testid="ai-practice-agent-restart-cancel"
+                                onclick={Callback::from({let restart_confirm=restart_confirm.clone();move |_|restart_confirm.set(false)})}>{"取消"}</button>
+                        </div>
+                    } else {
+                        <button type="button" class="btn btn-outline btn-sm mt-2"
+                            data-testid="ai-practice-agent-restart"
+                            onclick={Callback::from({let restart_confirm=restart_confirm.clone();move |_|restart_confirm.set(true)})}>{"重新开始解析"}</button>
+                    }
+                </section>
             }
             if !has_messages && !running && conversation.error.is_none() {
                 <p class="text-sm text-base-content/60">{"AI 根据原题、相关给定材料和你的要求进行解析，来源参考答案仅作参考。"}</p>
@@ -369,7 +487,10 @@ pub(crate) fn ai_practice_favorites_button(props: &AiPracticeFavoritesButtonProp
 pub(crate) struct AiPracticeFavoritesPageProps {
     pub module: AiPracticeModule,
     pub subject: AttrValue,
-    pub on_open: Callback<AiPracticeQuestionId>,
+    /// Every question currently shown by the browser, in display order, plus
+    /// the clicked position. The review page uses the whole list so its answer
+    /// sheet and page turns cover only the saved questions.
+    pub on_open: Callback<(Vec<AiPracticeQuestionId>, usize)>,
     pub on_back: Callback<MouseEvent>,
 }
 
@@ -512,8 +633,8 @@ pub(crate) fn ai_practice_favorites_page(props: &AiPracticeFavoritesPageProps) -
             .collect::<Vec<_>>();
         let on_open = props.on_open.clone();
         Callback::from(move |index: usize| {
-            if let Some(id) = ids.get(index) {
-                on_open.emit(id.clone());
+            if index < ids.len() {
+                on_open.emit((ids.clone(), index));
             }
         })
     };

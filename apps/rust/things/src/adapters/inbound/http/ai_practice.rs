@@ -35,6 +35,11 @@ fn failure(error: AiPracticeError) -> Response {
             "ai_practice_unavailable",
             "练习收藏暂不可用",
         ),
+        AiPracticeError::AttachmentExpired => (
+            StatusCode::BAD_REQUEST,
+            "ai_practice_attachment_expired",
+            "图片已过期或无效，请重新上传后再发送",
+        ),
     };
     error_json(status, code, message)
 }
@@ -128,6 +133,13 @@ pub(super) struct AgentMessage {
     message: String,
     #[serde(default)]
     attachments: Vec<String>,
+    /// Stable across a retry so an accepted turn is never stored twice.
+    #[serde(default)]
+    request_id: String,
+    /// Only set after the reader confirms starting over when a saved thread
+    /// can no longer be restored.
+    #[serde(default)]
+    fresh: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,7 +164,13 @@ pub(super) async fn agent_message(
         return failure(AiPracticeError::Unavailable);
     };
     match service
-        .send(&request.id, &request.message, &request.attachments)
+        .send(
+            &request.id,
+            &request.message,
+            &request.attachments,
+            &request.request_id,
+            request.fresh,
+        )
         .await
     {
         Ok(()) => Json(serde_json::json!({"accepted":true})).into_response(),
@@ -361,4 +379,23 @@ pub(super) async fn agent_events(
         axum::http::HeaderValue::from_static("no"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_attachment_tells_the_reader_to_upload_again() {
+        let response = failure(AiPracticeError::AttachmentExpired);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["error"]["code"], "ai_practice_attachment_expired");
+        assert!(body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("重新上传")));
+    }
 }

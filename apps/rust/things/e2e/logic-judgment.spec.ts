@@ -178,8 +178,8 @@ test("logic judgment typesets KaTeX in stems, choices, review and source cards",
   await page.getByTestId('logic-submit').click();
   const review=page.getByTestId('logic-review-content');
   await expect(review.locator('.katex').first()).toBeVisible();
-  await review.locator('summary').click();
-  await expect(review.locator('details .katex').first()).toBeVisible();
+  await expect(review.getByTestId('logic-explanation')).toContainText('交卷解析');
+  await expect(review.getByTestId('logic-explanation').locator('.katex').first()).toBeVisible();
 });
 
 test("deadline waits for the in-flight answer before automatically submitting once", async ({ page }) => {

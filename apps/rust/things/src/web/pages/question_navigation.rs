@@ -152,6 +152,47 @@ pub(crate) fn question_navigation(
     }
 }
 
+/// Favorites scope for AI practice: the same footer and answer sheet, but the
+/// number buttons and page turns only walk the questions the reader saved.
+pub(crate) fn favorite_question_navigation(
+    current: UseStateHandle<usize>,
+    index: usize,
+    markers: &[Option<bool>],
+    test_id: &'static str,
+    tab_test_id: &'static str,
+) -> Html {
+    let total = markers.len();
+    let previous = {
+        let current = current.clone();
+        Callback::from(move |_| current.set(index.saturating_sub(1)))
+    };
+    let next = {
+        let current = current.clone();
+        Callback::from(move |_| current.set((index + 1).min(total.saturating_sub(1))))
+    };
+    html! {
+        <footer class="relative z-40 flex shrink-0 items-center justify-between gap-2 border-t border-base-content/10 py-2"
+            data-testid={test_id} data-scope="favorites">
+            <button type="button" class="btn btn-outline btn-sm" disabled={index==0} onclick={previous}>{"上一题"}</button>
+            <nav class="flex min-w-0 flex-1 items-center justify-center gap-1 overflow-x-auto" aria-label="收藏题号导航">
+                {for (0..total).map(|i| {
+                    let current = current.clone();
+                    let marker = markers[i];
+                    let style = question_tab_style(i == index, marker, true);
+                    html! {
+                        <button type="button" class={style} data-testid={tab_test_id}
+                            aria-label={format!("收藏第{}题",i+1)}
+                            aria-current={(i==index).to_string()}
+                            onclick={Callback::from(move |_| current.set(i))}>{i+1}</button>
+                    }
+                })}
+            </nav>
+            <TrainingGeneratedAnswerSheet current={current.clone()} markers={markers.to_vec()} is_review={true} group_size={None}/>
+            <button type="button" class="btn btn-primary btn-sm" disabled={index+1>=total} onclick={next}>{"下一题"}</button>
+        </footer>
+    }
+}
+
 #[derive(Properties, PartialEq)]
 struct TrainingGeneratedAnswerSheetProps {
     current: UseStateHandle<usize>,
