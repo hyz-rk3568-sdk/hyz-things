@@ -125,21 +125,24 @@ test('watch shows saved AI practice favorites, history, cards, and AI review', a
       const tableLayout = await watch.locator('.watch-table').first().evaluate(element => {
         const table = element.querySelector('table')!;
         const firstCell = table.querySelector('th, td')!;
+        table.scrollLeft = 60;
         return {
           wrapperWidth: element.clientWidth,
-          wrapperScrollWidth: element.scrollWidth,
           tableWidth: table.getBoundingClientRect().width,
+          tableClientWidth: table.clientWidth,
+          tableScrollWidth: table.scrollWidth,
+          tableScrollLeft: table.scrollLeft,
           firstCellWidth: firstCell.getBoundingClientRect().width,
         };
       });
-      expect(tableLayout.tableWidth).toBeGreaterThanOrEqual(tableLayout.wrapperWidth - 1);
-      expect(tableLayout.wrapperScrollWidth).toBeGreaterThanOrEqual(tableLayout.tableWidth - 1);
+      expect(tableLayout.tableWidth).toBeLessThanOrEqual(tableLayout.wrapperWidth + 1);
+      expect(tableLayout.tableScrollWidth).toBeGreaterThan(tableLayout.tableClientWidth);
+      expect(tableLayout.tableScrollLeft).toBeGreaterThan(0);
       expect(tableLayout.firstCellWidth).toBeGreaterThanOrEqual(50);
-      const scrolled = await watch.locator('.watch-table').first().evaluate(element => {
-        element.scrollLeft = 60;
-        return element.scrollLeft;
-      });
-      expect(scrolled).toBeGreaterThan(0);
+      const overflowingFolds = await watch.locator('.watch-fold[open]').evaluateAll(folds =>
+        folds.filter(fold => fold.scrollWidth > fold.clientWidth + 1).length,
+      );
+      expect(overflowingFolds).toBe(0);
       const aiFold = watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' });
       await expect(aiFold.getByRole('heading', { name: '解析' })).toBeVisible();
       await expect(aiFold.locator('li').filter({ hasText: '蓝色标记间隔 5' })).toBeVisible();
