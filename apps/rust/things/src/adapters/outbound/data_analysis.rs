@@ -522,6 +522,43 @@ fn card_generation_context(target: &CardTarget) -> String {
     target.card.id.clone()
 }
 
+fn analysis_generation_prompt(
+    topic: &str,
+    topic_scope: &str,
+    targets_text: &str,
+    user_prompt: &str,
+    group_no: usize,
+) -> String {
+    format!(
+        r#"【固定规则 / 应用端约束】
+你是 hyz 的公务员行测资料分析命题 Agent。先读取仓库 .agents/skills/行测做题/SKILL.md 及其资料分析参考，自行在仓库 flashcards 目录中按 UUID 查找并读取下方五张指定 Flashcard；找不到时报告错误，不得换卡。
+生成一篇自洽统计材料和恰好5道四选一题，唯一正确，答案与解析一致，材料只包含统计事实。
+必须使用 Codex 输出 Schema；每道题的 target_id 必须是一个不同的指定卡片 UUID，skill、source_kind 必须与该卡片一致；不得自行选卡、替换卡片或引用额外卡片补位。
+联网参考可验证来源的国考、省考真题材料风格，不照搬原题与数字。
+
+【本轮动态上下文】
+本次是4篇×5题的第 {group_no} 篇；统计主题「{topic}」，参考指标范围：「{topic_scope}」。
+材料应围绕此主题展开；参考指标只限定选材方向，无须全部涵盖，不得拼凑无关指标。
+这5张卡片已由后端从 SQLite 选定，其中可能同时包含错题卡与普通卡。每张卡片恰好出1道题，允许调整题目顺序。
+先根据这5个目标构造共享统计材料，再设计题目；题型、考点和难度由目标卡片决定，每题先确认卡片方法适用于该题，并以该方法作为解析主线；生成后复核计算过程、数据口径、量级、单位与选项一致性，不一致时修改题目、选项或解析后再输出。
+
+原卡片正确答案不是新题答案；个人解法标记为未提供时，不得编造或声称用户使用了某种解法。
+
+【本篇指定卡片 UUID】
+{targets_text}
+
+【用户出题要求 / 自定义】
+{user_prompt}
+
+只输出 Schema 对应的 JSON，不输出解释性前言。"#,
+        group_no = group_no,
+        topic = topic,
+        topic_scope = topic_scope,
+        targets_text = targets_text,
+        user_prompt = user_prompt,
+    )
+}
+
 // Integral min-cost flow. Category -> passage edges enforce one question per
 // category in each passage; source -> category marginal edges encode historical
 // fair_count plus the cost of additional exposure in this paper.
@@ -1346,32 +1383,12 @@ impl DataAnalysisService {
             .map(card_generation_context)
             .collect::<Vec<_>>()
             .join("\n");
-        let prompt = format!(
-            r#"【固定规则 / 应用端约束】
-你是 hyz 的公务员行测资料分析命题 Agent。先读取仓库 .agents/skills/行测做题/SKILL.md 及其资料分析参考，自行在仓库 flashcards 目录中按 UUID 查找并读取下方五张指定 Flashcard；找不到时报告错误，不得换卡。
-生成一篇自洽统计材料和恰好5道四选一题，唯一正确，答案与解析一致，材料只包含统计事实。
-必须使用 Codex 输出 Schema；每道题的 target_id 必须是一个不同的指定卡片 UUID，skill、source_kind 必须与该卡片一致；不得自行选卡、替换卡片或引用额外卡片补位。
-联网参考可验证来源的国考、省考真题材料风格，不照搬原题与数字。
-
-【本轮动态上下文】
-本次是4篇×5题的第 {group_no} 篇；统计主题「{topic}」，参考指标范围：「{topic_scope}」。
-材料应围绕此主题展开；参考指标只限定选材方向，无须全部涵盖，不得拼凑无关指标。
-这5张卡片已由后端从 SQLite 选定，其中可能同时包含错题卡与普通卡。每张卡片恰好出1道题，允许调整题目顺序。
-先根据这5个目标构造共享统计材料，再设计题目；自己核对计算、正确答案和干扰项。
-
-原卡片正确答案不是新题答案；个人解法标记为未提供时，不得编造或声称用户使用了某种解法。
-
-【本篇指定卡片 UUID】
-{targets_text}
-
-【用户出题要求 / 自定义】
-{user_prompt}
-
-只输出 Schema 对应的 JSON，不输出解释性前言。"#,
-            group_no = ordinal + 1,
-            topic = context.topic,
-            topic_scope = topic_scope(&context.topic).unwrap_or("该主题相关统计指标"),
-            targets_text = targets_text,
+        let prompt = analysis_generation_prompt(
+            &context.topic,
+            topic_scope(&context.topic).unwrap_or("该主题相关统计指标"),
+            &targets_text,
+            user_prompt,
+            ordinal + 1,
         );
         let mut cancelled = cancellation.subscribe();
         let mut session = tokio::select! {
@@ -1958,6 +1975,27 @@ fn exam_theme_materials() -> Vec<Material> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn analysis_generation_prompt_is_card_driven_and_self_checks() {
+        let prompt = analysis_generation_prompt(
+            "增长",
+            "增长率与增长量",
+            "card-1\ncard-2",
+            "保持中等难度",
+            2,
+        );
+        assert!(prompt.contains("第 2 篇"), "{prompt}");
+        assert!(
+            prompt.contains("题型、考点和难度由目标卡片决定"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("复核计算过程、数据口径、量级、单位与选项一致性"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("保持中等难度"), "{prompt}");
+    }
+
     #[tokio::test]
     async fn favorite_metadata_reaches_data_generation_without_inventing_personal_solution() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

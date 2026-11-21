@@ -883,6 +883,35 @@ impl QuantitativeRelationsService {
     }
 }
 
+fn quantitative_generation_prompt(
+    request: &QuantitativeGenerationRequest,
+) -> Result<String, String> {
+    let targets_text = serde_json::to_string(&request.targets).map_err(error)?;
+    Ok(format!(
+        r#"【固定规则 / 应用端约束】
+你是 hyz 行测数量关系命题 Agent。先阅读仓库 .agents/skills/行测做题/SKILL.md 和 .agents/skills/行测做题/references/数量关系.md；根据目标题型阅读同目录中的 数量关系-方程比例与应用.md、数量关系-计数概率与最值.md、数量关系-几何数推与特殊题.md，必要时阅读 数量关系-实战验题与输出.md。只有来自 用户整理/数量关系/方程比例与应用、计数概率与最值、几何数推与特殊题 下的已同步 cards.md 或 错题/cards.md 可作为本轮命题目标。
+自行在仓库 flashcards 目录中按 UUID 查找并读取指定卡片；找不到时报告错误，不得换卡。根据后端指定的 Flashcard 命题，生成恰好10道原创四选一独立题，每张卡片恰好对应一道，target_id 必须为指定卡片 UUID，不可更换和复用，kind 固定 quantitative。
+题型、考点和难度由目标卡片决定；本轮卡片池覆盖方程、比例、利润、工程、行程、溶液、计数、概率、最值、周期、几何、数字推理及特殊题型。每题必须紧扣对应卡片的实际考点，只出文字条件充分、无需共享材料的四选一独立题。先确认卡片方法适用于本题，并以该方法作为解析主线；生成后优先从本轮卡片、数量关系 Skill 或 flashcards 目录中的其他相关卡片中寻找第二种独立方法验算；确实没有第二种方法时，再用代入、逆推、估算、边界或单位检查等方式核对，不一致时修改题目或解析后再输出。需要图形辅助理解的几何题设置 diagram_required 为 true，在 question 末尾提供独立的 ```svg 代码块；其他题设置为 false。SVG 使用 xmlns="http://www.w3.org/2000/svg" 和正宽高 viewBox，可使用渐变、样式、变换、滤镜及 #id 内部引用，禁止脚本、事件处理器、foreignObject 和外部资源。检查图形点位、标注和题干条件一致，画不准确时重新出题。题干只陈述已知条件，不泄露思路、公式、答案。
+遵循资料分析已验证的命题责任分工：应用只检验结构、题量、选项、目标唯一性，数学正确性和语义唯一性由 Codex 自检。
+
+【本轮动态上下文】
+所选10张卡由 SQLite 依据本模块 VCNT 排序产生，有方法卡也可有真实错题卡。每张必须生成一题；先识别相关方法再构思不同的完整题目，避免简单替换旧题数字。
+Codex 自行验算每题数值、边界、单位、正确选项唯一性、解析与 correct_index 一致性；发现不确定必须先修正后输出。
+
+原卡片正确答案不是新题答案；个人解法标记为未提供时，不得编造或声称用户使用了某种解法。
+
+【本轮指定卡片 UUID】
+{targets_text}
+
+【用户出题要求 / 自定义】
+{user_prompt}
+
+只输出合法 JSON：{{"questions":[{{"target_id":"...","kind":"quantitative","question":"...","diagram_required":false,"options":["...","...","...","..."],"correct_index":0,"explanation":"..."}}]}}，题目恰好10道，correct_index 从0到3，不要前言。"#,
+        targets_text = targets_text,
+        user_prompt = request.user_prompt,
+    ))
+}
+
 #[async_trait::async_trait]
 impl QuantitativeGenerationPort for CodexConfig {
     async fn generate(
@@ -906,30 +935,7 @@ impl QuantitativeGenerationPort for CodexConfig {
     ) -> Result<Vec<GeneratedQuestion>, String> {
         // Follow the verified data-analysis generation contract: the server fixes
         // all target cards and checks shape/identity, while Codex checks mathematics.
-        let targets_text = serde_json::to_string(&request.targets).map_err(error)?;
-        let prompt = format!(
-            r#"【固定规则 / 应用端约束】
-你是 hyz 行测数量关系命题 Agent。先阅读仓库 .agents/skills/行测做题/SKILL.md 和 .agents/skills/行测做题/references/数量关系.md；根据目标题型阅读同目录中的 数量关系-方程比例与应用.md、数量关系-计数概率与最值.md、数量关系-几何数推与特殊题.md，必要时阅读 数量关系-实战验题与输出.md。只有来自 用户整理/数量关系/方程比例与应用、计数概率与最值、几何数推与特殊题 下的已同步 cards.md 或 错题/cards.md 可作为本轮命题目标。
-自行在仓库 flashcards 目录中按 UUID 查找并读取指定卡片；找不到时报告错误，不得换卡。根据后端指定的 Flashcard 命题，生成恰好10道原创四选一独立题，每张卡片恰好对应一道，target_id 必须为指定卡片 UUID，不可更换和复用，kind 固定 quantitative。
-覆盖三类方法对应的方程、比例、利润、工程、行程、溶液、计数、概率、最值、周期、几何、数字推理及特殊题型，但每题必须紧扣对应卡片的实际考点。只出文字条件充分、无需共享材料的四选一独立题。需要图形辅助理解的几何题设置 diagram_required 为 true，在 question 末尾提供独立的 ```svg 代码块；其他题设置为 false。SVG 使用 xmlns="http://www.w3.org/2000/svg" 和正宽高 viewBox，可使用渐变、样式、变换、滤镜及 #id 内部引用，禁止脚本、事件处理器、foreignObject 和外部资源。检查图形点位、标注和题干条件一致，画不准确时重新出题。题干只陈述已知条件，不泄露思路、公式、答案。
-遵循资料分析已验证的命题责任分工：应用只检验结构、题量、选项、目标唯一性，数学正确性和语义唯一性由 Codex 自检。
-
-【本轮动态上下文】
-所选10张卡由 SQLite 依据本模块 VCNT 排序产生，有方法卡也可有真实错题卡。每张必须生成一题；先识别相关方法再构思不同的完整题目，避免简单替换旧题数字。
-Codex 自行验算每题数值、边界、单位、正确选项唯一性、解析与 correct_index 一致性；发现不确定必须先修正后输出。
-
-原卡片正确答案不是新题答案；个人解法标记为未提供时，不得编造或声称用户使用了某种解法。
-
-【本轮指定卡片 UUID】
-{targets_text}
-
-【用户出题要求 / 自定义】
-{user_prompt}
-
-只输出合法 JSON：{{"questions":[{{"target_id":"...","kind":"quantitative","question":"...","diagram_required":false,"options":["...","...","...","..."],"correct_index":0,"explanation":"..."}}]}}，题目恰好10道，correct_index 从0到3，不要前言。"#,
-            targets_text = targets_text,
-            user_prompt = request.user_prompt,
-        );
+        let prompt = quantitative_generation_prompt(&request)?;
         let mut cancelled = cancellation.subscribe();
         let mut session = tokio::select! {
             result=self.connect()=>result?,
@@ -1004,6 +1010,34 @@ impl crate::application::quantitative_relations::QuantitativeRelationsPort
 #[cfg(test)]
 mod quantitative_tests {
     use super::*;
+    #[test]
+    fn generation_prompt_is_card_driven_and_self_checks() {
+        let request = QuantitativeGenerationRequest {
+            targets: vec![QuantitativeGenerationTarget {
+                target_id: "target-1".into(),
+                card_id: "card-1".into(),
+                card_path: "用户整理/数量关系/方程比例与应用/cards.md".into(),
+                front: "front".into(),
+                back: "back".into(),
+                correct_answer: vec!["A".into()],
+                kind: "quantitative".into(),
+            }],
+            user_prompt: "保持中等难度".into(),
+        };
+        let prompt = quantitative_generation_prompt(&request).unwrap();
+        assert!(
+            prompt.contains("题型、考点和难度由目标卡片决定"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("flashcards 目录中的其他相关卡片中寻找第二种独立方法"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("确实没有第二种方法"), "{prompt}");
+        assert!(prompt.contains("保持中等难度"), "{prompt}");
+        assert!(!prompt.contains("覆盖三类方法对应的"), "{prompt}");
+    }
+
     #[test]
     fn quantitative_pool_uses_only_three_canonical_method_decks() {
         for group in ["方程比例与应用", "计数概率与最值", "几何数推与特殊题"]

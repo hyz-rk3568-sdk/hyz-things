@@ -36,10 +36,11 @@ enum LogicAction {
 struct LogicScrollPaneProps {
     question_index: usize,
     prefix: &'static str,
-    status: &'static str,
     right_title: AttrValue,
     question: Html,
     answers: Html,
+    #[prop_or_default]
+    scroll_scope: Option<AttrValue>,
     #[prop_or_default]
     header_actions: Html,
     #[prop_or_default]
@@ -51,7 +52,15 @@ struct LogicScrollPaneProps {
 #[function_component(LogicScrollPane)]
 fn logic_scroll_pane(props: &LogicScrollPaneProps) -> Html {
     let prefix = props.prefix;
-    let scroll = use_training_scroll_pair();
+    let page = props
+        .flashcard_page
+        .clone()
+        .or_else(|| props.ai_page.clone());
+    let scroll = use_review_scroll_pair(
+        props.scroll_scope.clone(),
+        props.question_index,
+        page.is_some(),
+    );
     let question_scroll = scroll.first;
     let answer_scroll = scroll.second;
     let question_edges = scroll.first_edges;
@@ -59,25 +68,6 @@ fn logic_scroll_pane(props: &LogicScrollPaneProps) -> Html {
     let refresh_edges = scroll.refresh;
     let on_scroll = scroll.on_scroll;
     let scratchpad_open = use_context::<bool>().unwrap_or(false);
-    let page = props
-        .flashcard_page
-        .clone()
-        .or_else(|| props.ai_page.clone());
-    {
-        let question_scroll = question_scroll.clone();
-        let answer_scroll = answer_scroll.clone();
-        let refresh_edges = refresh_edges.clone();
-        use_effect_with((props.question_index, props.status), move |_| {
-            if let Some(element) = question_scroll.cast::<web_sys::HtmlElement>() {
-                element.set_scroll_top(0);
-            }
-            if let Some(element) = answer_scroll.cast::<web_sys::HtmlElement>() {
-                element.set_scroll_top(0);
-            }
-            refresh_edges.emit(());
-            || ()
-        });
-    }
     {
         let refresh_edges = refresh_edges.clone();
         use_effect_with(scratchpad_open, move |_| {
@@ -762,7 +752,7 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                         </div>
                     } else {
                         <TrainingSwipeSurface current={current.clone()} total={active.questions.len()}><InkOverlay question_index={index} responsive={true} scroll_linked={true} persist_key={format!("{prefix}-{}-{index}",active.id)}>
-                            <LogicScrollPane prefix={prefix} question_index={index} status="作答中"
+                            <LogicScrollPane prefix={prefix} question_index={index}
                                 right_title={format!("第 {}/{} 题", index+1, active.questions.len())}
                                 question={html! {
                                     <div class="study-markdown whitespace-pre-wrap break-words text-base font-normal leading-8" data-testid={format!("{prefix}-question")}>
@@ -945,7 +935,7 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                 notices={alert}
                 content={html! {
                     <TrainingSwipeSurface current={review_nav_current.clone()} total={review_nav_total}><InkOverlay question_index={index} responsive={true} scroll_linked={true} persist_key={format!("{prefix}-{}-{index}",score.id)}>
-                        <LogicScrollPane prefix={prefix} question_index={index} status={grade}
+                        <LogicScrollPane prefix={prefix} question_index={index} scroll_scope={Some(AttrValue::from(score.id.clone()))}
                             right_title={format!("{}第 {}/{} 题 · {}", review_scope_label.clone().unwrap_or_default(), index+1, score.questions.len(), grade)}
                             header_actions={answer_actions} ai_page={ai_page} flashcard_page={flashcard_page}
                             question={html! {

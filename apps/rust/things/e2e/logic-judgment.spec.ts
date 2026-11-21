@@ -103,6 +103,7 @@ async function logicFixture(page: import('@playwright/test').Page, subject: 'log
     available:true, started:0, eligible:24, configured:true,
     failAnswer:false, saveGate:null as Promise<void>|null,
     prompt:'原提示', promptWrites:[] as unknown[],
+    explanation:'交卷解析：$A \\rightarrow B$',
   };
   await page.route(`**/api/v1/study/${endpoint}/**`,async route=>{
     const path=new URL(route.request().url()).pathname;
@@ -145,7 +146,7 @@ async function logicFixture(page: import('@playwright/test').Page, subject: 'log
     else if(path.endsWith('/submit') || path.endsWith('/result')) {
       if(path.endsWith('/submit')) state.submitted++;
       data={id:state.run.id,correct:0,total:10,answered:state.run.answers.filter(a=>a!==null).length,
-        questions:state.run.questions.map((q,i)=>({...q,chosen:state.run.answers[i],correct_index:1,explanation:'交卷解析：$A \\rightarrow B$',card_id:`card-${i}`,card_path:'判断/形式推理/S1-直言命题/cards.md',front:'方法 $A \\rightarrow B$',back:'说明'}))};
+        questions:state.run.questions.map((q,i)=>({...q,chosen:state.run.answers[i],correct_index:1,explanation:state.explanation,card_id:`card-${i}`,card_path:'判断/形式推理/S1-直言命题/cards.md',front:'方法 $A \\rightarrow B$',back:'说明'}))};
     }
     else if(path.includes('/runs/')) data=state.run;
     await route.fulfill({json:data});
@@ -434,6 +435,34 @@ test("disabled logic scroll buttons shield text in practice and review", async (
       await expectNoHorizontalOverflow(page);
     }
   }
+});
+
+test("logic review remembers both pane scroll positions per question", async ({page})=>{
+  await page.setViewportSize({width:834,height:1112});
+  const {state,open}=await logicFixture(page);
+  state.run.questions[0].question='长题干与演算条件。\n\n'.repeat(80);
+  state.run.questions[0].options=['甲'.repeat(400),'乙'.repeat(400),'丙'.repeat(400),'丁'.repeat(400)];
+  state.explanation='解析步骤与验算过程。\n\n'.repeat(120);
+  await open();
+  await page.getByTestId('logic-resume').click();
+  await page.getByTestId('logic-submit').click();
+  await expect(page.getByTestId('logic-result')).toBeVisible();
+  const question=page.getByTestId('logic-question-scroll');
+  const answer=page.getByTestId('logic-answer-scroll');
+  await expect.poll(()=>question.evaluate(el=>el.scrollHeight-el.clientHeight)).toBeGreaterThan(240);
+  await expect.poll(()=>answer.evaluate(el=>el.scrollHeight-el.clientHeight)).toBeGreaterThan(240);
+  await question.evaluate(el=>{el.scrollTop=160;});
+  await answer.evaluate(el=>{el.scrollTop=220;});
+  await expect.poll(()=>question.evaluate(el=>el.scrollTop)).toBe(160);
+  await expect.poll(()=>answer.evaluate(el=>el.scrollTop)).toBe(220);
+  await page.getByRole('button',{name:'下一题',exact:true}).click();
+  await expect(page.getByTestId('logic-question')).toContainText('单题 2');
+  await expect.poll(()=>question.evaluate(el=>el.scrollTop)).toBe(0);
+  await expect.poll(()=>answer.evaluate(el=>el.scrollTop)).toBe(0);
+  await page.getByRole('button',{name:'上一题',exact:true}).click();
+  await expect(page.getByTestId('logic-question')).toContainText('长题干与演算条件');
+  await expect.poll(()=>question.evaluate(el=>el.scrollTop)).toBe(160);
+  await expect.poll(()=>answer.evaluate(el=>el.scrollTop)).toBe(220);
 });
 
 test("quantitative scratch ink follows the quantitative question and answer panes", async ({ page }) => {

@@ -8,12 +8,6 @@ use hyz_things::domain::question_bank::{
     SavePracticeAnswer, SetFavorite, SetPracticePaused,
 };
 
-#[wasm_bindgen::prelude::wasm_bindgen(module = "/src/web/review_scroll.js")]
-extern "C" {
-    #[wasm_bindgen::prelude::wasm_bindgen(js_name = restoreReviewScroll)]
-    fn restore_review_scroll(element: &HtmlElement, offset: i32) -> js_sys::Function;
-}
-
 #[derive(Default)]
 struct ReviewScrollMemory {
     session: Option<String>,

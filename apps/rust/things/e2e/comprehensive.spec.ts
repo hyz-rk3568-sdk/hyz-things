@@ -37,12 +37,14 @@ test("ink snapshots preserve exact coverage and colors across edge-alpha rasteri
   expect(await captureInk(canvas)).not.toBe(original);
 });
 
-async function openHeldScrollWorkspace(page: Page, openInk=true) {
+async function openHeldScrollWorkspace(page: Page, openInk=true, longContent=false) {
   const started = Date.now();
   const groups = Array.from({length:4},(_,group)=>({
     material:{topic:`材料 ${group+1}`,text:"某项业务量同比增长15.2%。\n\n".repeat(100)},
     questions:Array.from({length:5},(_,index)=>({
-      question:`第${group*5+index+1}题`,options:["甲","乙","丙","丁"],skill:"基期量",
+      question:longContent?`第${group*5+index+1}题 ${"题干条件与推演依据。\n\n".repeat(60)}`:`第${group*5+index+1}题`,
+      options:longContent?["甲".repeat(240),"乙".repeat(240),"丙".repeat(240),"丁".repeat(240)]:["甲","乙","丙","丁"],
+      skill:"基期量",
     })),
   }));
   const run = {id:"held-scroll-run",status:"active",current_question:0,
@@ -68,7 +70,7 @@ async function openHeldScrollWorkspace(page: Page, openInk=true) {
       result={id:run.id,correct:0,total:20,materials:groups.map(group=>group.material),
         questions:groups.flatMap((group,g)=>group.questions.map((question,q)=>({
           number:g*5+q+1,...question,chosen:null,correct_index:0,answer:"甲",
-          explanation:"解析",topic:group.material.topic,evidence:"业务量同比增长15.2%",
+          explanation:longContent?"解析过程。\n\n".repeat(120):"解析",topic:group.material.topic,evidence:"业务量同比增长15.2%",
         })))};
     } else if (path.endsWith("/claim")) {
       result={run,control_token:"held-scroll-token"};
@@ -139,6 +141,29 @@ test("comprehensive answer header scrolls the question independently", async ({p
   await down.click();
   expect(await question.evaluate(el=>el.scrollTop)).toBe(32);
   expect(await page.getByTestId("analysis-material-scroll").evaluate(el=>el.scrollTop)).toBe(0);
+});
+
+test("comprehensive review remembers both pane scroll positions per question", async ({page})=>{
+  await page.setViewportSize({width:1180,height:820});
+  await openHeldScrollWorkspace(page,false,true);
+  await page.getByRole("button",{name:"交卷",exact:true}).click();
+  await expect(page.getByTestId("analysis-result")).toBeVisible();
+  const material=page.getByTestId("analysis-material-scroll");
+  const answer=page.getByTestId("analysis-question");
+  await expect.poll(()=>material.evaluate(el=>el.scrollHeight-el.clientHeight)).toBeGreaterThan(240);
+  await expect.poll(()=>answer.evaluate(el=>el.scrollHeight-el.clientHeight)).toBeGreaterThan(240);
+  await material.evaluate(el=>{el.scrollTop=180;});
+  await answer.evaluate(el=>{el.scrollTop=240;});
+  await expect.poll(()=>material.evaluate(el=>el.scrollTop)).toBe(180);
+  await expect.poll(()=>answer.evaluate(el=>el.scrollTop)).toBe(240);
+  await page.getByRole("button",{name:"下一题",exact:true}).click();
+  await expect(answer).toContainText("第2题");
+  await expect.poll(()=>material.evaluate(el=>el.scrollTop)).toBe(0);
+  await expect.poll(()=>answer.evaluate(el=>el.scrollTop)).toBe(0);
+  await page.getByRole("button",{name:"上一题",exact:true}).click();
+  await expect(answer).toContainText("第1题");
+  await expect.poll(()=>material.evaluate(el=>el.scrollTop)).toBe(180);
+  await expect.poll(()=>answer.evaluate(el=>el.scrollTop)).toBe(240);
 });
 
 test("timed training navigation uses only safe area and footer spacing at the bottom", async ({page})=>{
