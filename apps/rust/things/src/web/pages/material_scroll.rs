@@ -1,7 +1,17 @@
 use gloo_timers::callback::{Interval, Timeout};
+use std::collections::BTreeMap;
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{Event, EventTarget, MouseEvent, PointerEvent};
 use yew::prelude::*;
+
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/src/web/review_scroll.js")]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = restoreReviewScroll)]
+    pub(crate) fn restore_review_scroll(
+        element: &web_sys::HtmlElement,
+        offset: i32,
+    ) -> js_sys::Function;
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct ScrollEdges {
@@ -81,6 +91,99 @@ pub(crate) fn use_training_scroll_pair() -> TrainingScrollPair {
         refresh,
         on_scroll,
     }
+}
+
+/// Per-question scroll offsets for a split workspace. Mirrors the question
+/// bank: offsets are saved only while the question is active and are restored
+/// after programmatic content updates settle.
+#[derive(Default)]
+struct ReviewScrollMemory {
+    scope: Option<String>,
+    positions: BTreeMap<usize, (i32, i32)>,
+}
+
+/// A scroll pair that remembers where the reader was for each question.
+///
+/// `scope` identifies the practice run being reviewed; a change clears the
+/// saved offsets. When `panel_open` is true the right pane hosts a nested AI or
+/// flashcard surface, so offsets are neither saved nor restored.
+#[hook]
+pub(crate) fn use_review_scroll_pair(
+    scope: Option<AttrValue>,
+    question_index: usize,
+    panel_open: bool,
+) -> TrainingScrollPair {
+    let mut pair = use_training_scroll_pair();
+    let memory = use_mut_ref(ReviewScrollMemory::default);
+    {
+        let refresh = pair.refresh.clone();
+        let memory = memory.clone();
+        let scope = scope.clone();
+        pair.on_scroll = Callback::from(move |event: Event| {
+            if let Some(scope) = scope.as_ref() {
+                let node = event.target_unchecked_into::<web_sys::HtmlElement>();
+                if !node.has_attribute("data-review-scroll-restoring") {
+                    let mut saved = memory.borrow_mut();
+                    if saved.scope.as_deref() != Some(&**scope) {
+                        saved.scope = Some(scope.to_string());
+                        saved.positions.clear();
+                    }
+                    let position = saved.positions.entry(question_index).or_default();
+                    if node.get_attribute("data-ink-pane").as_deref() == Some("material") {
+                        position.0 = node.scroll_top();
+                    } else {
+                        position.1 = node.scroll_top();
+                    }
+                }
+            }
+            refresh.emit(());
+        });
+    }
+    {
+        let first = pair.first.clone();
+        let second = pair.second.clone();
+        let refresh = pair.refresh.clone();
+        let memory = memory.clone();
+        use_effect_with(
+            (scope, question_index, panel_open),
+            move |(scope, question_index, panel_open)| {
+                let mut cleanup = Vec::new();
+                if let Some(scope) = scope {
+                    let saved = {
+                        let mut saved = memory.borrow_mut();
+                        if saved.scope.as_deref() != Some(&**scope) {
+                            saved.scope = Some(scope.to_string());
+                            saved.positions.clear();
+                        }
+                        saved.positions.get(question_index).copied()
+                    };
+                    if !*panel_open {
+                        let (material, question) = saved.unwrap_or_default();
+                        if let Some(node) = first.cast::<web_sys::HtmlElement>() {
+                            cleanup.push(restore_review_scroll(&node, material));
+                        }
+                        if let Some(node) = second.cast::<web_sys::HtmlElement>() {
+                            cleanup.push(restore_review_scroll(&node, question));
+                        }
+                    }
+                } else {
+                    if let Some(node) = first.cast::<web_sys::HtmlElement>() {
+                        node.set_scroll_top(0);
+                    }
+                    if let Some(node) = second.cast::<web_sys::HtmlElement>() {
+                        node.set_scroll_top(0);
+                    }
+                }
+                refresh.emit(());
+                move || {
+                    for cancel in cleanup {
+                        let _ = cancel.call0(&wasm_bindgen::JsValue::NULL);
+                    }
+                }
+            },
+        );
+    }
+    pair
 }
 
 const MATERIAL_HOLD_DELAY_MS: u32 = 300;

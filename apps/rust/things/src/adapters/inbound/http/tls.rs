@@ -6,12 +6,18 @@
 //! The certificate is provisioned on first boot and persisted under
 //! `/userdata` so it survives restarts and OTA upgrades; the private key is
 //! root-only and never leaves the device.
+//!
+//! A managed certificate (for example a Let's Encrypt identity installed by
+//! `acme.sh`) can coexist with the self-signed identity. The managed chain is
+//! selected by SNI for the configured public hostname, while IP-literal and
+//! LAN accesses keep using the self-signed identity. Managed files are never
+//! generated or rotated by the portal.
 
 use std::{
     fs,
     io::{self, ErrorKind},
     net::{Ipv6Addr, SocketAddr},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -24,6 +30,8 @@ use tokio_rustls::{
             pem::PemObject,
             {CertificateDer, PrivateKeyDer},
         },
+        server::{ClientHello, ResolvesServerCert},
+        sign::CertifiedKey,
         ServerConfig,
     },
     TlsAcceptor,
@@ -36,17 +44,26 @@ const CERT_DIRECTORY: &str = "/userdata/hyz-things/tls";
 const CERTIFICATE_FILE: &str = "server.crt";
 const PRIVATE_KEY_FILE: &str = "server.key";
 const IPV6_SAN_FILE: &str = "server.ipv6-san";
+const MANAGED_CERTIFICATE_FILE: &str = "managed.crt";
+const MANAGED_PRIVATE_KEY_FILE: &str = "managed.key";
 const CERTIFICATE_VALIDITY_YEARS: u16 = 10;
 
-/// Loads or provisions the persisted TLS identity with the observed public IPv6 SAN.
+/// Loads or provisions the persisted TLS identities.
+///
+/// The self-signed identity covers LAN and IP-literal access. The optional
+/// managed identity is selected by SNI for the configured public hostname.
 pub struct PortalTls {
     acceptor: TlsAcceptor,
 }
 
 impl PortalTls {
-    /// Reuses the persisted certificate unless its public IPv6 SAN needs refreshing.
-    pub fn load_or_generate(public_ipv6: Option<Ipv6Addr>) -> Result<Self, String> {
-        let acceptor = load_or_generate_in(Path::new(CERT_DIRECTORY), public_ipv6)?;
+    /// Reuses the persisted identities, refreshing only the self-signed IPv6 SAN.
+    pub fn load_or_generate(
+        public_ipv6: Option<Ipv6Addr>,
+        public_hostname: Option<&str>,
+    ) -> Result<Self, String> {
+        let acceptor =
+            load_or_generate_in(Path::new(CERT_DIRECTORY), public_ipv6, public_hostname)?;
         Ok(Self { acceptor })
     }
 
@@ -58,26 +75,65 @@ impl PortalTls {
 fn load_or_generate_in(
     directory: &Path,
     public_ipv6: Option<Ipv6Addr>,
+    public_hostname: Option<&str>,
 ) -> Result<TlsAcceptor, String> {
-    if let Some(acceptor) = load_persisted_certificate(directory, public_ipv6) {
-        return Ok(acceptor);
-    }
+    let self_signed = match load_persisted_certificate(directory, public_ipv6) {
+        Some(identity) => identity,
+        None => {
+            let certificate_path = directory.join(CERTIFICATE_FILE);
+            let private_key_path = directory.join(PRIVATE_KEY_FILE);
+            let identity = generate_certificate(&certificate_path, &private_key_path, public_ipv6)?;
+            let ipv6_san_path = directory.join(IPV6_SAN_FILE);
+            match public_ipv6 {
+                Some(public_ipv6) => {
+                    write_private(&ipv6_san_path, format!("{public_ipv6}\n").as_bytes())?
+                }
+                None => remove_if_present(&ipv6_san_path)?,
+            }
+            identity
+        }
+    };
 
-    let certificate_path = directory.join(CERTIFICATE_FILE);
-    let private_key_path = directory.join(PRIVATE_KEY_FILE);
-    let ipv6_san_path = directory.join(IPV6_SAN_FILE);
-    let acceptor = generate_certificate(&certificate_path, &private_key_path, public_ipv6)?;
-    match public_ipv6 {
-        Some(public_ipv6) => write_private(&ipv6_san_path, format!("{public_ipv6}\n").as_bytes())?,
-        None => remove_if_present(&ipv6_san_path)?,
-    }
-    Ok(acceptor)
+    let managed = match public_hostname {
+        Some(_) => match load_managed_identity(directory) {
+            Ok(Some(identity)) => Some(identity),
+            Ok(None) => {
+                logging::event(
+                    Level::Info,
+                    "tls",
+                    "load_identity",
+                    "managed_identity_absent",
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                None
+            }
+            Err(error_code) => {
+                logging::event(
+                    Level::Warn,
+                    "tls",
+                    "load_identity",
+                    "managed_identity_unavailable",
+                    Some(error_code),
+                    None,
+                    None,
+                    None,
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
+    build_acceptor(self_signed, managed, public_hostname)
 }
 
 fn load_persisted_certificate(
     directory: &Path,
     public_ipv6: Option<Ipv6Addr>,
-) -> Option<TlsAcceptor> {
+) -> Option<CertifiedKey> {
     let certificate_path = directory.join(CERTIFICATE_FILE);
     let private_key_path = directory.join(PRIVATE_KEY_FILE);
     if !certificate_path.exists() || !private_key_path.exists() {
@@ -91,8 +147,8 @@ fn load_persisted_certificate(
         return None;
     }
 
-    match load_certificate(&certificate_path, &private_key_path) {
-        Ok(acceptor) => Some(acceptor),
+    match load_identity(&certificate_path, &private_key_path) {
+        Ok(identity) => Some(identity),
         Err(_error) => {
             logging::event(
                 Level::Warn,
@@ -109,6 +165,35 @@ fn load_persisted_certificate(
     }
 }
 
+fn load_managed_identity(directory: &Path) -> Result<Option<CertifiedKey>, &'static str> {
+    let certificate_path = directory.join(MANAGED_CERTIFICATE_FILE);
+    let private_key_path = directory.join(MANAGED_PRIVATE_KEY_FILE);
+    match (certificate_path.exists(), private_key_path.exists()) {
+        (false, false) => return Ok(None),
+        (true, true) => {}
+        _ => return Err("managed_tls_identity_incomplete"),
+    }
+
+    validate_managed_file(&certificate_path, false)
+        .map_err(|_| "managed_tls_identity_unreadable")?;
+    validate_managed_file(&private_key_path, true)
+        .map_err(|_| "managed_tls_identity_unreadable")?;
+    load_identity(&certificate_path, &private_key_path)
+        .map(Some)
+        .map_err(|_| "managed_tls_identity_unreadable")
+}
+
+fn validate_managed_file(path: &Path, private: bool) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() || (private && metadata.mode() & 0o077 != 0) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "managed TLS files must be root-only regular files",
+        ));
+    }
+    Ok(())
+}
+
 fn remove_if_present(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -117,31 +202,59 @@ fn remove_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
-fn load_certificate(certificate_path: &Path, private_key_path: &Path) -> io::Result<TlsAcceptor> {
-    let certificate_pem = fs::read(certificate_path)?;
-    let private_key_pem = fs::read(private_key_path)?;
-    let certificates = vec![
-        CertificateDer::from_pem_slice(&certificate_pem).map_err(|error| {
+fn load_identity(certificate_path: &Path, private_key_path: &Path) -> io::Result<CertifiedKey> {
+    let certificates = read_certificate_chain(certificate_path)?;
+    let private_key = read_private_key(private_key_path)?;
+    certified_key(certificates, private_key)
+}
+
+fn read_certificate_chain(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
+    let pem = fs::read(path)?;
+    let certificates = CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
             io::Error::new(
                 ErrorKind::InvalidData,
-                format!("device certificate is not valid PEM: {error}"),
+                format!("TLS certificate chain is not valid PEM: {error}"),
             )
-        })?,
-    ];
-    let private_key = PrivateKeyDer::from_pem_slice(&private_key_pem).map_err(|error| {
+        })?;
+    if certificates.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "TLS certificate chain is empty",
+        ));
+    }
+    Ok(certificates)
+}
+
+fn read_private_key(path: &Path) -> io::Result<PrivateKeyDer<'static>> {
+    let pem = fs::read(path)?;
+    PrivateKeyDer::from_pem_slice(&pem).map_err(|error| {
         io::Error::new(
             ErrorKind::InvalidData,
-            format!("device private key is not valid PEM: {error}"),
+            format!("TLS private key is not valid PEM: {error}"),
         )
-    })?;
-    server_acceptor(certificates, private_key)
+    })
+}
+
+fn certified_key(
+    certificates: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+) -> io::Result<CertifiedKey> {
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    CertifiedKey::from_der(certificates, private_key, &provider).map_err(|error| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("TLS identity is invalid: {error}"),
+        )
+    })
 }
 
 fn generate_certificate(
     certificate_path: &Path,
     private_key_path: &Path,
     public_ipv6: Option<Ipv6Addr>,
-) -> Result<TlsAcceptor, String> {
+) -> Result<CertifiedKey, String> {
     use rcgen::{date_time_ymd, CertificateParams, DnType, KeyPair};
 
     let key_pair =
@@ -164,19 +277,18 @@ fn generate_certificate(
         .self_signed(&key_pair)
         .map_err(|error| format!("TLS self-signing failed: {error}"))?;
 
-    fs::create_dir_all(
-        certificate_path
-            .parent()
-            .expect("certificate path must have a parent"),
-    )
-    .map_err(|error| format!("cannot create {CERT_DIRECTORY}: {error}"))?;
+    let directory = certificate_path
+        .parent()
+        .expect("certificate path must have a parent");
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
     write_private(certificate_path, certificate.pem().as_bytes())?;
     write_private(private_key_path, key_pair.serialize_pem().as_bytes())?;
 
     let certificates = vec![certificate.der().clone()];
     let private_key = PrivateKeyDer::try_from(key_pair.serialize_der())
         .map_err(|error| format!("generated private key is unusable: {error}"))?;
-    server_acceptor(certificates, private_key)
+    certified_key(certificates, private_key)
         .map_err(|error| format!("generated TLS identity is unusable: {error}"))
 }
 
@@ -194,21 +306,46 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("cannot flush {}: {error}", path.display()))
 }
 
-fn server_acceptor(
-    certificates: Vec<CertificateDer<'static>>,
-    private_key: PrivateKeyDer<'static>,
-) -> io::Result<TlsAcceptor> {
+fn build_acceptor(
+    self_signed: CertifiedKey,
+    managed: Option<CertifiedKey>,
+    public_hostname: Option<&str>,
+) -> Result<TlsAcceptor, String> {
+    let resolver = PortalCertificateResolver {
+        self_signed: Arc::new(self_signed),
+        managed: managed.map(Arc::new),
+        public_hostname: public_hostname.map(str::to_owned),
+    };
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(certificates, private_key)
-        .map_err(|error| {
-            io::Error::new(
-                ErrorKind::InvalidData,
-                format!("TLS identity is invalid: {error}"),
-            )
-        })?;
+        .with_cert_resolver(Arc::new(resolver));
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+#[derive(Debug)]
+struct PortalCertificateResolver {
+    self_signed: Arc<CertifiedKey>,
+    managed: Option<Arc<CertifiedKey>>,
+    public_hostname: Option<String>,
+}
+
+impl ResolvesServerCert for PortalCertificateResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let (Some(managed), Some(expected), Some(requested)) = (
+            self.managed.as_ref(),
+            self.public_hostname.as_deref(),
+            client_hello.server_name(),
+        ) {
+            if requested
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(expected)
+            {
+                return Some(managed.clone());
+            }
+        }
+        Some(self.self_signed.clone())
+    }
 }
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -358,12 +495,96 @@ where
 mod tests {
     use super::*;
     use axum::serve::Listener;
-    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        time::Duration,
+    };
+    use tokio_rustls::rustls::pki_types::ServerName;
+
+    fn test_directory(label: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("hyz-things-tls-{label}-{}", std::process::id()));
+        fs::remove_dir_all(&directory).ok();
+        fs::create_dir_all(&directory).expect("create test TLS directory");
+        directory
+    }
+
+    fn read_first_certificate(path: &Path) -> CertificateDer<'static> {
+        let pem = fs::read(path).expect("read certificate PEM");
+        CertificateDer::from_pem_slice(&pem).expect("parse first certificate")
+    }
+
+    /// Writes a managed identity and returns its leaf certificate.
+    fn write_managed_identity(directory: &Path, dns_name: &str) -> CertificateDer<'static> {
+        let key_pair = rcgen::KeyPair::generate().expect("generate managed key");
+        let params = rcgen::CertificateParams::new(vec![dns_name.to_owned()])
+            .expect("create managed certificate parameters");
+        let certificate = params
+            .self_signed(&key_pair)
+            .expect("create managed certificate");
+        fs::write(directory.join(MANAGED_CERTIFICATE_FILE), certificate.pem())
+            .expect("write managed certificate");
+        let private_key_path = directory.join(MANAGED_PRIVATE_KEY_FILE);
+        fs::write(&private_key_path, key_pair.serialize_pem()).expect("write managed key");
+        fs::set_permissions(&private_key_path, fs::Permissions::from_mode(0o600))
+            .expect("restrict managed key");
+        certificate.der().clone()
+    }
+
+    fn extra_certificate(dns_name: &str) -> (String, CertificateDer<'static>) {
+        let key_pair = rcgen::KeyPair::generate().expect("generate extra key");
+        let params = rcgen::CertificateParams::new(vec![dns_name.to_owned()])
+            .expect("create extra certificate parameters");
+        let certificate = params
+            .self_signed(&key_pair)
+            .expect("create extra certificate");
+        (certificate.pem(), certificate.der().clone())
+    }
+
+    async fn handshake_peer_chain(
+        acceptor: TlsAcceptor,
+        server_name: ServerName<'static>,
+    ) -> Vec<CertificateDer<'static>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind handshake test listener");
+        let address = listener.local_addr().expect("read handshake test address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept test client");
+            acceptor.accept(stream).await
+        });
+
+        let client_config = tokio_rustls::rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(SkipServerVerification::new())
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect handshake test client");
+        let tls = connector
+            .connect(server_name, stream)
+            .await
+            .expect("complete handshake test client");
+        let chain = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .map(<[CertificateDer<'_>]>::to_vec)
+            .unwrap_or_default();
+        server
+            .await
+            .expect("join handshake test server")
+            .expect("complete handshake test server");
+        drop(tls);
+        chain
+    }
 
     #[test]
     fn generated_self_signed_identity_round_trips() {
-        let directory =
-            std::env::temp_dir().join(format!("hyz-things-tls-test-{}", std::process::id()));
+        let directory = test_directory("round-trip");
         let certificate_path = directory.join(CERTIFICATE_FILE);
         let private_key_path = directory.join(PRIVATE_KEY_FILE);
 
@@ -378,7 +599,7 @@ mod tests {
             & 0o777;
         assert_eq!(key_mode, 0o600, "private key must be root-only");
 
-        let loaded = load_certificate(&certificate_path, &private_key_path)
+        let loaded = load_identity(&certificate_path, &private_key_path)
             .expect("persisted identity must load back");
         drop(generated);
         drop(loaded);
@@ -454,12 +675,12 @@ mod tests {
             .parse::<Ipv6Addr>()
             .unwrap();
 
-        let first = load_or_generate_in(&directory, Some(first_address))
+        let first = load_or_generate_in(&directory, Some(first_address), None)
             .expect("generate certificate for the first address");
         drop(first);
         let certificate_path = directory.join(CERTIFICATE_FILE);
         let first_certificate = fs::read(&certificate_path).expect("first certificate");
-        let same = load_or_generate_in(&directory, Some(first_address))
+        let same = load_or_generate_in(&directory, Some(first_address), None)
             .expect("reuse certificate for the same address");
         drop(same);
         assert_eq!(
@@ -467,7 +688,7 @@ mod tests {
             first_certificate
         );
 
-        let refreshed = load_or_generate_in(&directory, Some(next_address))
+        let refreshed = load_or_generate_in(&directory, Some(next_address), None)
             .expect("refresh certificate for the new address");
         drop(refreshed);
         assert_ne!(
@@ -479,6 +700,129 @@ mod tests {
                 .expect("IPv6 SAN marker")
                 .trim(),
             next_address.to_string()
+        );
+
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[tokio::test]
+    async fn managed_identity_is_selected_for_the_public_hostname() {
+        let directory = test_directory("managed-sni");
+        drop(load_or_generate_in(&directory, None, None).expect("generate self-signed identity"));
+        let managed = write_managed_identity(&directory, "things.hyzz.cloud");
+        let self_signed = read_first_certificate(&directory.join(CERTIFICATE_FILE));
+
+        let acceptor = load_or_generate_in(&directory, None, Some("things.hyzz.cloud"))
+            .expect("load both identities");
+
+        let chain = handshake_peer_chain(
+            acceptor.clone(),
+            ServerName::try_from("things.hyzz.cloud".to_owned()).expect("managed server name"),
+        )
+        .await;
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].as_ref(), managed.as_ref());
+
+        let chain = handshake_peer_chain(
+            acceptor.clone(),
+            ServerName::try_from("hyz-things.local".to_owned()).expect("LAN server name"),
+        )
+        .await;
+        assert_eq!(chain[0].as_ref(), self_signed.as_ref());
+
+        let chain =
+            handshake_peer_chain(acceptor, ServerName::from(IpAddr::V4(Ipv4Addr::LOCALHOST))).await;
+        assert_eq!(chain[0].as_ref(), self_signed.as_ref());
+
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[tokio::test]
+    async fn managed_identity_serves_the_full_certificate_chain() {
+        let directory = test_directory("managed-chain");
+        drop(load_or_generate_in(&directory, None, None).expect("generate self-signed identity"));
+        let leaf = write_managed_identity(&directory, "things.hyzz.cloud");
+        let (intermediate_pem, intermediate) = extra_certificate("intermediate.invalid");
+        let chain_path = directory.join(MANAGED_CERTIFICATE_FILE);
+        let mut chain = fs::read_to_string(&chain_path).expect("managed certificate PEM");
+        chain.push_str(&intermediate_pem);
+        fs::write(&chain_path, chain).expect("write managed certificate chain");
+
+        let acceptor = load_or_generate_in(&directory, None, Some("things.hyzz.cloud"))
+            .expect("load managed chain");
+        let served = handshake_peer_chain(
+            acceptor,
+            ServerName::try_from("things.hyzz.cloud".to_owned()).expect("managed server name"),
+        )
+        .await;
+
+        assert_eq!(served.len(), 2, "the intermediate must be served");
+        assert_eq!(served[0].as_ref(), leaf.as_ref());
+        assert_eq!(served[1].as_ref(), intermediate.as_ref());
+
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[tokio::test]
+    async fn managed_identity_with_a_mismatched_key_falls_back_to_self_signed() {
+        let directory = test_directory("managed-mismatch");
+        drop(load_or_generate_in(&directory, None, None).expect("generate self-signed identity"));
+        let managed = write_managed_identity(&directory, "things.hyzz.cloud");
+        let unrelated_key = rcgen::KeyPair::generate().expect("generate unrelated key");
+        let key_path = directory.join(MANAGED_PRIVATE_KEY_FILE);
+        fs::write(&key_path, unrelated_key.serialize_pem()).expect("write unrelated key");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+            .expect("restrict unrelated key");
+        let self_signed = read_first_certificate(&directory.join(CERTIFICATE_FILE));
+
+        let acceptor = load_or_generate_in(&directory, None, Some("things.hyzz.cloud"))
+            .expect("fall back to the self-signed identity");
+        let chain = handshake_peer_chain(
+            acceptor,
+            ServerName::try_from("things.hyzz.cloud".to_owned()).expect("managed server name"),
+        )
+        .await;
+
+        assert_ne!(chain[0].as_ref(), managed.as_ref());
+        assert_eq!(chain[0].as_ref(), self_signed.as_ref());
+
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn managed_identity_is_not_replaced_when_public_ipv6_changes() {
+        let directory = test_directory("managed-ipv6");
+        let first_address = "240e:380:4308:da10:7c0d:6ff:fec7:143"
+            .parse::<Ipv6Addr>()
+            .unwrap();
+        let next_address = "240e:380:4308:da10:7c0d:6ff:fec7:144"
+            .parse::<Ipv6Addr>()
+            .unwrap();
+
+        drop(
+            load_or_generate_in(&directory, Some(first_address), None)
+                .expect("generate self-signed identity"),
+        );
+        write_managed_identity(&directory, "things.hyzz.cloud");
+        let managed_path = directory.join(MANAGED_CERTIFICATE_FILE);
+        let managed = fs::read(&managed_path).expect("managed certificate");
+        let self_signed_path = directory.join(CERTIFICATE_FILE);
+        let self_signed = fs::read(&self_signed_path).expect("self-signed certificate");
+
+        drop(
+            load_or_generate_in(&directory, Some(next_address), Some("things.hyzz.cloud"))
+                .expect("refresh the self-signed identity"),
+        );
+
+        assert_eq!(
+            fs::read(&managed_path).expect("managed certificate after refresh"),
+            managed,
+            "the managed identity must never be rewritten"
+        );
+        assert_ne!(
+            fs::read(&self_signed_path).expect("self-signed certificate after refresh"),
+            self_signed,
+            "the self-signed identity must still track the public IPv6"
         );
 
         fs::remove_dir_all(&directory).ok();
@@ -558,8 +902,9 @@ mod tests {
             .expect("create test certificate");
         let private_key =
             PrivateKeyDer::try_from(key_pair.serialize_der()).expect("serialize test private key");
-        server_acceptor(vec![certificate.der().clone()], private_key)
-            .expect("create test TLS acceptor")
+        let identity = certified_key(vec![certificate.der().clone()], private_key)
+            .expect("build test TLS identity");
+        build_acceptor(identity, None, None).expect("create test TLS acceptor")
     }
 
     #[tokio::test]

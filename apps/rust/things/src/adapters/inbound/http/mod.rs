@@ -70,6 +70,7 @@ mod logic_judgment;
 mod quantitative_relations;
 mod tls;
 mod training_time;
+mod watch;
 pub use training_time::with_training_time;
 
 pub use tls::{PortalTls, TlsListener};
@@ -613,6 +614,8 @@ pub fn app_with_loopback_runtime_frontend(
         None,
         None,
         None,
+        None,
+        None,
     )
 }
 
@@ -635,6 +638,10 @@ pub fn app_with_loopback_runtime_frontend_and_flashcards(
         Arc<crate::adapters::outbound::flashcard_source::FilesystemFlashcardSource>,
     >,
     logic_judgment: Option<Arc<dyn crate::application::logic_judgment::LogicJudgmentPort>>,
+    data_analysis: Option<Arc<crate::adapters::outbound::data_analysis::DataAnalysisService>>,
+    quantitative_relations: Option<
+        Arc<dyn crate::application::quantitative_relations::QuantitativeRelationsPort>,
+    >,
 ) -> io::Result<Router> {
     validate_exact_loopback_origin(&exact_loopback_origin)?;
     let assets = AssetStore::from_tar(frontend_tar)?;
@@ -646,9 +653,9 @@ pub fn app_with_loopback_runtime_frontend_and_flashcards(
             camera: Some(camera),
             flashcards,
             flashcard_source,
-            data_analysis: None,
+            data_analysis,
             logic_judgment,
-            quantitative_relations: None,
+            quantitative_relations,
             camera_scope: Some(CameraAccessScope::Lan),
             csrf_token,
             allowed_origin: exact_loopback_origin,
@@ -734,6 +741,14 @@ fn app_with_assets(
         installed_apps,
     } = configuration;
     Router::new()
+        .route("/watch", get(watch::entry))
+        .route("/watch/style.css", get(watch::style))
+        .route("/watch/{module}", get(watch::module))
+        .route("/watch/{module}/{view}", get(watch::list))
+        .route("/watch/{module}/question/{id}", get(watch::question))
+        .route("/watch/{module}/record/{id}", get(watch::record))
+        .route("/watch/{module}/item/{id}/{index}", get(watch::ai_item))
+        .route("/watch/login", on(MethodFilter::POST, watch::login))
         .route(
             "/api/v1/question-bank/data-version",
             on(MethodFilter::GET, question_bank::data_version),
@@ -2723,6 +2738,9 @@ async fn frontend_asset(
     if path == "api" || path.starts_with("api/") {
         return not_found_json();
     }
+    if path == "watch" || path.starts_with("watch/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if !safe_asset_path(&path) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -3227,6 +3245,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
     // 405. Sensitive GET handlers still enforce normal administrator session and JSON Origin/CSRF.
     // Only exact mutation paths are allowed; each handler enforces its own policy.
     let path = request.uri().path();
+    let watch_path = path == "/watch" || path.starts_with("/watch/");
     let allowed = request.method() == Method::GET
         || request.method() == Method::POST && is_post_path(path)
         || request.method() == Method::DELETE
@@ -3253,9 +3272,13 @@ async fn security_headers(request: Request, next: Next) -> Response {
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static(if watch_path {
+            "same-origin"
+        } else {
+            "no-referrer"
+        }),
     );
-    headers.insert("content-security-policy", HeaderValue::from_static(CSP));
+    headers.insert("content-security-policy", HeaderValue::from_static(if watch_path { "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'" } else { CSP }));
     headers.insert(
         "permissions-policy",
         // 摄像头对讲（全双工）需要浏览器麦克风：`microphone` 仅对本源开放，

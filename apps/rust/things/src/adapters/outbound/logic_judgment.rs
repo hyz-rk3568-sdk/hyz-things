@@ -861,6 +861,31 @@ impl LogicJudgmentService {
     }
 }
 
+fn logic_generation_prompt(request: &LogicGenerationRequest) -> Result<String, String> {
+    Ok(format!(
+        r#"【固定规则 / 应用端约束】
+你是行测形式推理命题 Agent。读取 .agents/skills/行测做题/SKILL.md 及形式推理解题文档；Skill 和 Flashcard 只负责解题方法。自行在仓库 flashcards 目录中按 UUID 查找并读取指定卡片；找不到时报告错误，不得换卡。
+固定生成10道原创独立四选一题，kind 为 formal。每个 target_id 是指定卡片 UUID，对应一题，不得换卡或补题。题型、考点和难度由目标卡片决定；本轮卡片池仅包含形式推理的直言命题、联言选言假言命题、组合排列和特殊题型，不得改写成论证、原因解释、图推、定义、类比、日常结论或共享材料题。题干须包含全部条件且不得泄露答案。
+先确认卡片方法适用于本题，并以该方法作为解析主线；生成后优先从本轮卡片、形式推理 Skill 或 flashcards 目录中的其他相关卡片中寻找第二种独立方法验算；确实没有第二种方法时，再用代入、逆推、枚举或边界检查等方式核对，不一致时修改题目或解析后再输出。
+Codex 自行检查逻辑、答案唯一性、平行结构等价、选项歧义、正确索引与解析一致性。应用只检查 JSON 结构、题数、卡片身份和前后权限，不验算语义逻辑。严格遵守 outputSchema，correct_index 为0至3。
+
+【本轮动态上下文】
+后端 SQLite 已按本模块 VCNT 选定10张已同步卡片，禁止自行换卡。每张卡片恰好生成一道题，原有方法优先；可跨知识点调用满足题干条件的技巧，不得硬套或伪造用户方法。
+
+原卡片的正确答案不是新题答案；未提供个人解法时，不得编造或声称用户使用了某种解法。
+
+【本轮指定卡片 UUID】
+{}
+
+【用户出题要求 / 自定义】
+{}
+
+只输出 outputSchema 的 JSON，不得用用户偏好覆盖固定题量、题型与目标约束。"#,
+        serde_json::to_string(&request.targets).map_err(error)?,
+        request.user_prompt
+    ))
+}
+
 #[async_trait::async_trait]
 impl LogicGenerationPort for CodexConfig {
     async fn generate(
@@ -884,27 +909,7 @@ impl LogicGenerationPort for CodexConfig {
     ) -> Result<Vec<GeneratedQuestion>, String> {
         // The immutable contract, server-selected cards and user preferences
         // follow the same explicit boundaries as data analysis.
-        let prompt = format!(
-            r#"【固定规则 / 应用端约束】
-你是行测形式推理命题 Agent。读取 .agents/skills/行测做题/SKILL.md 及形式推理解题文档；Skill 和 Flashcard 只负责解题方法。自行在仓库 flashcards 目录中按 UUID 查找并读取指定卡片；找不到时报告错误，不得换卡。
-固定生成10道原创独立四选一题，kind 为 formal。每个 target_id 是指定卡片 UUID，对应一题，不得换卡或补题。范围仅包括直言命题、联言选言假言命题、组合排列和特殊题型；排除论证、原因解释、图推、定义、类比、日常结论和共享材料题。题干须包含全部条件且不得泄露答案。
-Codex 自行检查逻辑、答案唯一性、平行结构等价、选项歧义、正确索引与解析一致性。应用只检查 JSON 结构、题数、卡片身份和前后权限，不验算语义逻辑。严格遵守 outputSchema，correct_index 为0至3。
-
-【本轮动态上下文】
-后端 SQLite 已按本模块 VCNT 选定10张已同步卡片，禁止自行换卡。每张卡片恰好生成一道题，原有方法优先；可跨知识点调用满足题干条件的技巧，不得硬套或伪造用户方法。
-
-原卡片的正确答案不是新题答案；未提供个人解法时，不得编造或声称用户使用了某种解法。
-
-【本轮指定卡片 UUID】
-{}
-
-【用户出题要求 / 自定义】
-{}
-
-只输出 outputSchema 的 JSON，不得用用户偏好覆盖固定题量、题型与目标约束。"#,
-            serde_json::to_string(&request.targets).map_err(error)?,
-            request.user_prompt
-        );
+        let prompt = logic_generation_prompt(&request)?;
         let mut cancelled = cancellation.subscribe();
         let mut session = tokio::select! {
             result=self.connect()=>result?,
@@ -977,6 +982,34 @@ impl crate::application::logic_judgment::LogicJudgmentPort for LogicJudgmentServ
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generation_prompt_is_card_driven_and_self_checks() {
+        let request = LogicGenerationRequest {
+            targets: vec![LogicGenerationTarget {
+                target_id: "target-1".into(),
+                card_id: "card-1".into(),
+                card_path: "用户整理/判断推理/形式推理/直言命题/cards.md".into(),
+                front: "front".into(),
+                back: "back".into(),
+                correct_answer: vec!["A".into()],
+                kind: "formal".into(),
+            }],
+            user_prompt: "保持中等难度".into(),
+        };
+        let prompt = logic_generation_prompt(&request).unwrap();
+        assert!(
+            prompt.contains("题型、考点和难度由目标卡片决定"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("flashcards 目录中的其他相关卡片中寻找第二种独立方法"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("确实没有第二种方法"), "{prompt}");
+        assert!(prompt.contains("保持中等难度"), "{prompt}");
+        assert!(!prompt.contains("范围仅包括"), "{prompt}");
+    }
+
     #[test]
     fn only_synced_formal_logic_sources_are_eligible() {
         for directory in ["直言命题", "联言选言假言命题", "组合排列", "特殊题型"]

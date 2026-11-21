@@ -1687,91 +1687,18 @@ S=\frac{\pi}{12}
 
 ### Back
 
-## 答案
+**独立求解选 A，90 平方米。**
 
-**选 A，90 平方米。** 这是独立计算的结果。
+**考点**　等高三角形的面积比等于底边比。已知阴影面积，直接从阴影标 1 份。
 
-你图中标的 \(BE=y、EC=2y\) 是对的，所以 **\(EC\) 占整个 \(BC\) 的 \(\frac23\)**。差别在于：这个 \(\frac23\) 对应的是 **\(\triangle AEC\) 占 \(\triangle ABC\) 的面积比例**，不能直接当成阴影占大三角形的比例。
+1. **沿 \(AC\) 看。** \(\triangle ADE\) 和 \(\triangle CDE\) 共用顶点 \(E\)，底边比 \(AD:DC=1:3\)。阴影 \(ADE\) 标 **1 份**，\(CDE\) 就是 **3 份**，合起来 \(AEC\) 是 **4 份**。
+2. **沿 \(BC\) 看。** \(\triangle ABE\) 和 \(\triangle AEC\) 共用顶点 \(A\)，底边比 \(BE:EC=1:2\)。\(AEC\) 的 **4 份**对应 \(EC\)，所以 \(ABE\) 是 **2 份**，合起来 \(ABC\) 是 **6 份**。
 
-## 判型与所用套路
+阴影 1 份是 15 平方米，大三角形面积是 \(15\times6=90\) 平方米。
 
-这是**平面几何面积比例题**。用“等高的三角形，面积比等于底边比”，把线段比例一步步转成面积比例。
+**验算**　从整体往回算，\(AEC\) 占 \(ABC\) 的 \(\frac23\)，\(ADE\) 占 \(AEC\) 的 \(\frac14\)，所以阴影面积为 \(90\times\frac23\times\frac14=15\) 平方米。原卷未提供参考答案。
 
-## 关键条件
-
-- \(CD=3AD\)，所以 \(AD:AC=1:4\)。
-- \(EC=2BE\)，所以 \(EC:BC=2:3\)。
-- 阴影 \(\triangle ADE\) 的面积为 \(15\)。
-
-```svg
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 300">
-<title>三角形面积比例示意图</title>
-<polygon points="160,35 30,255 560,255" fill="white" stroke="#243447" stroke-width="3"/>
-<polygon points="160,35 260,90 207,255" fill="#b7d9ee" stroke="#243447" stroke-width="2"/>
-<line x1="207" y1="255" x2="560" y2="255" stroke="#243447" stroke-width="3"/>
-<line x1="260" y1="90" x2="207" y2="255" stroke="#243447" stroke-width="2"/>
-<text x="150" y="25" font-family="sans-serif" fill="#172536">A</text>
-<text x="265" y="85" font-family="sans-serif" fill="#172536">D</text>
-<text x="15" y="278" font-family="sans-serif" fill="#172536">B</text>
-<text x="200" y="278" font-family="sans-serif" fill="#172536">E</text>
-<text x="565" y="270" font-family="sans-serif" fill="#172536">C</text>
-<text x="104" y="278" font-family="sans-serif" fill="#172536">y</text>
-<text x="375" y="278" font-family="sans-serif" fill="#172536">2y</text>
-<text x="193" y="115" font-family="sans-serif" fill="#172536">15</text>
-</svg>
-```
-
-## 按套路分步求解
-
-**第一步：从阴影求 \(\triangle AEC\)。**
-
-\(\triangle ADE\) 与 \(\triangle AEC\) 的底分别是 \(AD、AC\)，从 \(E\) 到直线 \(AC\) 的高相同。因此：
-
-\[
-S_{ADE}:S_{AEC}=AD:AC=1:4
-\]
-
-所以：
-
-\[
-S_{AEC}=15\times4=60
-\]
-
-**第二步：从 \(\triangle AEC\) 求整个 \(\triangle ABC\)。**
-
-\(\triangle AEC\) 与 \(\triangle ABC\) 的底分别是 \(EC、BC\)，从 \(A\) 到直线 \(BC\) 的高相同。因此：
-
-\[
-S_{AEC}:S_{ABC}=EC:BC=2:3
-\]
-
-所以：
-
-\[
-S_{ABC}=60\div\frac23=\boxed{90\text{ 平方米}}
-\]
-
-## 快速验算与排除干扰项
-
-阴影占整体的比例是两步比例相乘：
-
-\[
-\frac{S_{ADE}}{S_{ABC}}
-=\frac14\times\frac23
-=\frac16
-\]
-
-因此整体面积 \(15\div\frac16=90\)，其余选项均不符合。
-
-如果你的 \(\frac23\) 是指 \(\triangle AEC\) 占整体的比例，那这一步正确；**还需要补上阴影占 \(\triangle AEC\) 的 \(\frac14\)**。图中红色辅助线和标注没有显示完整计算，不能仅凭图片断定你具体哪一步算错。
-
-## 与原卷参考对照
-
-原卷的 Answer 和 Explanation 均为空，**没有参考答案可供对照**；A 是以上独立求解的结果。
-
-## 复盘提醒
-
-每写一个面积比例，先说清楚“**哪两个三角形等高、哪两条边是底**”。尤其注意 \(CD=3AD\) 给出的是 **\(AD:CD=1:3\)**，换成整体时才是 **\(AD:AC=1:4\)**。
+**复盘**　每次换底边，先认准共用顶点，再确认手里的份数对应哪一段底边。本题第二次分份时，\(AEC\) 的 4 份对应 \(EC\)。
 
 ---
 
@@ -2452,6 +2379,10 @@ S_{\triangle POA}=S_{\triangle QOB}
 ## 复盘提醒
 
 遇到“**三角形两边中点＋连线相交**”，先找中线平分面积；需要比较交点附近的区域时，可以连接**第三个顶点与交点**，再用等底同高把面积分成份数。注意题目要求的是**两块阴影之和**。
+
+### 补充定理｜三角形重心定理
+
+三角形的三条中线交于同一点，这个点叫做**重心**。重心把每条中线分成 \(2:1\) 两段，**靠顶点的一段是 2 份，靠边中点的一段是 1 份**。
 
 ---
 

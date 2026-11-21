@@ -15,7 +15,7 @@ use hyz_contract::router::{ControlOperation, ControlResult};
 use hyz_things::{
     adapters::{
         inbound::http::{app, app_with_control, app_with_control_and_allowed_origins},
-        outbound::portal_config::parse_allowed_origins,
+        outbound::portal_config::parse_public_config,
     },
     application::{
         ports::{PortalControlError, PortalControlHandler},
@@ -419,8 +419,9 @@ async fn configured_https_origin_allows_mutation_and_keeps_port_exact() {
                 server_control,
                 "csrf-test".to_owned(),
                 address.port(),
-                parse_allowed_origins("ALIYUN_DOMAIN=example.invalid\nALIYUN_RR=things\n", 8080)
-                    .expect("derive configured public origin"),
+                parse_public_config("ALIYUN_DOMAIN=example.invalid\nALIYUN_RR=things\n", 8080)
+                    .expect("derive configured public origin")
+                    .allowed_origins,
             ),
         )
         .await
@@ -1035,5 +1036,262 @@ async fn logic_judgment_authorization_typed_mutations_and_exact_routes() {
         assert_eq!(response.status(), expected, "{path}");
     }
     assert_eq!(service.calls.load(Ordering::Relaxed), 5);
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_entry_shows_a_login_page_without_javascript() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let control: Arc<dyn PortalControlHandler> = Arc::new(FakeControl::default());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app(read_status(control)))
+            .await
+            .unwrap();
+    });
+    let response = tokio::task::spawn_blocking(move || http_request(address, "GET", "/watch"))
+        .await
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.contains("手表登录"));
+    assert!(response.contains("<form"));
+    assert_eq!(
+        response_header(&response, "referrer-policy").as_deref(),
+        Some("same-origin")
+    );
+    assert!(!response.contains("<script"));
+    server.abort();
+}
+
+struct WatchLogicPort;
+#[async_trait]
+impl hyz_things::application::logic_judgment::LogicJudgmentPort for WatchLogicPort {
+    async fn execute(
+        &self,
+        operation: hyz_things::application::logic_judgment::LogicJudgmentOperation,
+    ) -> Result<serde_json::Value, hyz_things::application::logic_judgment::LogicJudgmentError>
+    {
+        use hyz_things::application::logic_judgment::{LogicJudgmentError, LogicJudgmentOperation};
+        let id = "019a31b7-8c42-7c16-a6d1-0c1f0f34c821";
+        match operation {
+            LogicJudgmentOperation::History => {
+                Ok(serde_json::json!([{ "id": id, "correct": 1, "total": 1 }]))
+            }
+            LogicJudgmentOperation::Result(value) if value == id => Ok(
+                serde_json::json!({"id":id,"materials":[{"topic":"材料","text":"共享练习材料"}],"questions":[{"related_card":{"front":"关联卡片正面","back":"关联卡片背面"},"question":"逻辑题干","options":["甲","乙"],"correct_index":1,"explanation":"逻辑解析","card_path":"资料分析/cards.md","front":"卡片正面 ![卡图](images/a.png)","back":"卡片背面"},{"question":"第二题","options":["甲","乙"],"correct_index":0,"explanation":"第二题解析"}]}),
+            ),
+            _ => Err(LogicJudgmentError::Unavailable),
+        }
+    }
+}
+
+#[tokio::test]
+async fn watch_logic_history_and_question_use_the_real_application_port() {
+    use hyz_things::{
+        adapters::inbound::http::app_with_admin_control_and_logic_judgment,
+        application::admin::AdminApplication,
+        domain::admin::{AdminLoginRequest, AdminPasswordChangeRequest, SecretString},
+    };
+    let platform = Arc::new(LogicAdminPlatform::default());
+    let admin = Arc::new(
+        AdminApplication::initialize(platform.clone(), platform.clone(), platform).unwrap(),
+    );
+    let session = admin
+        .login(&AdminLoginRequest {
+            password: SecretString::new("admin"),
+        })
+        .unwrap()
+        .token;
+    admin
+        .change_password(
+            &session,
+            &AdminPasswordChangeRequest {
+                current_password: SecretString::new("admin"),
+                new_password: SecretString::new("Logic-test-password-2026"),
+            },
+        )
+        .unwrap();
+    let control: Arc<dyn PortalControlHandler> = Arc::new(FakeControl::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app_with_admin_control_and_logic_judgment(
+        read_status(control.clone()),
+        control,
+        admin,
+        "csrf".into(),
+        8080,
+        Some(Arc::new(WatchLogicPort)),
+    );
+    let router = hyz_things::adapters::inbound::http::with_ai_practice(
+        router,
+        Some(Arc::new(
+            hyz_things::application::ai_practice::AiPracticeFavorites::new(Arc::new(
+                WatchFavorites,
+            )),
+        )),
+    );
+    let router = hyz_things::adapters::inbound::http::with_ai_practice_agent(
+        router,
+        Some(Arc::new(
+            hyz_things::application::ai_practice::AiPracticeAgent::new(Arc::new(WatchAgent)),
+        )),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{address}/watch/logic");
+    let cookie = format!("hyz_admin_session={}", session.expose());
+    let client = reqwest::Client::new();
+    let favorites = client
+        .get(format!("{base}/favorites"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(favorites.contains("逻辑题干"));
+    let history = client
+        .get(format!("{base}/history"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let id = "019a31b7-8c42-7c16-a6d1-0c1f0f34c821";
+    assert!(history.contains(id));
+    let record = client
+        .get(format!("{base}/record/{id}"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(record.contains("逻辑题干"));
+    let question = client
+        .get(format!("{base}/item/{id}/0"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for text in ["逻辑题干", "乙", "逻辑解析", "卡片正面", "卡片背面"] {
+        assert!(question.contains(text), "missing {text}");
+    }
+    assert!(question.contains("<strong>保存的 AI 解析</strong>"));
+    assert!(question.contains("共享练习材料"));
+    assert!(question.contains("关联卡片正面"));
+    assert!(
+        question.contains("/api/v1/study/assets/%E8%B5%84%E6%96%99%E5%88%86%E6%9E%90/images/a.png")
+    );
+    assert!(question.contains("下一题"));
+    server.abort();
+}
+
+struct WatchFavorites;
+#[async_trait]
+impl hyz_things::application::ai_practice::AiPracticeFavoritesPort for WatchFavorites {
+    async fn set(
+        &self,
+        _: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
+        _: bool,
+    ) -> Result<(), hyz_things::application::ai_practice::AiPracticeError> {
+        panic!("watch must not write favorites")
+    }
+    async fn list(
+        &self,
+    ) -> Result<
+        Vec<hyz_things::domain::ai_practice::AiPracticeQuestionId>,
+        hyz_things::application::ai_practice::AiPracticeError,
+    > {
+        use hyz_things::domain::ai_practice::{AiPracticeModule, AiPracticeQuestionId};
+        Ok(vec![AiPracticeQuestionId {
+            module: AiPracticeModule::LogicJudgment,
+            session_id: "019a31b7-8c42-7c16-a6d1-0c1f0f34c821".into(),
+            question: 0,
+        }])
+    }
+}
+
+struct WatchAgent;
+#[async_trait]
+impl hyz_things::application::ai_practice::AiPracticeAgentPort for WatchAgent {
+    async fn state(
+        &self,
+        _: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
+    ) -> Result<
+        hyz_things::domain::ai_practice::AiPracticeAgentState,
+        hyz_things::application::ai_practice::AiPracticeError,
+    > {
+        use hyz_things::domain::ai_practice::{AiPracticeAgentState, AiPracticeMessage};
+        Ok(AiPracticeAgentState {
+            status: "complete".into(),
+            messages: vec![AiPracticeMessage {
+                role: "assistant".into(),
+                content: "**保存的 AI 解析**".into(),
+                tool: None,
+            }],
+            partial: String::new(),
+            error: None,
+        })
+    }
+    async fn attach(
+        &self,
+        _: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
+        _: &str,
+        _: &[u8],
+    ) -> Result<String, hyz_things::application::ai_practice::AiPracticeError> {
+        panic!("read only")
+    }
+    async fn send(
+        &self,
+        _: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
+        _: &str,
+        _: &[String],
+        _: &str,
+        _: bool,
+    ) -> Result<(), hyz_things::application::ai_practice::AiPracticeError> {
+        panic!("read only")
+    }
+    async fn stop(
+        &self,
+        _: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
+    ) -> Result<(), hyz_things::application::ai_practice::AiPracticeError> {
+        panic!("read only")
+    }
+    async fn delete(
+        &self,
+        _: &hyz_things::domain::ai_practice::AiPracticeQuestionId,
+    ) -> Result<(), hyz_things::application::ai_practice::AiPracticeError> {
+        panic!("read only")
+    }
+    fn subscribe(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<hyz_things::domain::ai_practice::AiPracticeQuestionId>
+    {
+        tokio::sync::broadcast::channel(1).1
+    }
+}
+
+#[tokio::test]
+async fn unknown_watch_paths_do_not_fall_back_to_the_spa() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let control: Arc<dyn PortalControlHandler> = Arc::new(FakeControl::default());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app(read_status(control)))
+            .await
+            .unwrap()
+    });
+    let response =
+        tokio::task::spawn_blocking(move || http_request(address, "GET", "/watch/unknown/a/b/c"))
+            .await
+            .unwrap();
+    assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"));
     server.abort();
 }

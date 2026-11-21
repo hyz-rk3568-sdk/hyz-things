@@ -25,6 +25,8 @@ struct AnalysisPanesProps {
     material: hyz_things::domain::data_analysis::Material,
     question: Html,
     question_index: usize,
+    #[prop_or_default]
+    scroll_scope: Option<AttrValue>,
     #[prop_or_else(|| AttrValue::from("题目与选项"))]
     right_title: AttrValue,
     #[prop_or_default]
@@ -39,7 +41,15 @@ struct AnalysisPanesProps {
 // advances exactly one rendered text line. Keep controls outside scrollable content.
 #[function_component(AnalysisPanes)]
 fn analysis_panes(props: &AnalysisPanesProps) -> Html {
-    let scroll = use_training_scroll_pair();
+    let page = props
+        .flashcard_page
+        .clone()
+        .or_else(|| props.ai_page.clone());
+    let scroll = use_review_scroll_pair(
+        props.scroll_scope.clone(),
+        props.question_index,
+        page.is_some(),
+    );
     let passage = scroll.first;
     let question_scroll = scroll.second;
     let scroll_state = scroll.first_edges;
@@ -47,10 +57,6 @@ fn analysis_panes(props: &AnalysisPanesProps) -> Html {
     let refresh_scroll_edges = scroll.refresh;
     let on_scroll = scroll.on_scroll;
     let scratchpad_open = use_context::<bool>().unwrap_or(false);
-    let page = props
-        .flashcard_page
-        .clone()
-        .or_else(|| props.ai_page.clone());
     {
         let refresh_scroll_edges = refresh_scroll_edges.clone();
         use_effect_with(
@@ -1237,6 +1243,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                 content={html! {
                     <InkOverlay question_index={index} persist_key={format!("{}-workspace-{}",review_id,index)} responsive={true} scroll_linked={true}><TrainingSwipeSurface current={review_nav_current.clone()} total={review_nav_total}>
                         <AnalysisPanes material={score.materials[group_index].clone()} question={review_question} question_index={index}
+                            scroll_scope={Some(AttrValue::from(review_id.clone()))}
                             right_title={format!("第 {}/{} 题 · 材料 {}/{}", index+1, score.questions.len(), group_index+1, score.materials.len())}
                             header_actions={answer_actions} ai_page={ai_page} flashcard_page={flashcard_page}/>
                     </TrainingSwipeSurface></InkOverlay>

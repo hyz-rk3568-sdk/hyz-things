@@ -3383,3 +3383,578 @@ async fn codex_rate_limits_require_admin_and_same_origin() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn watch_login_form_accepts_same_origin_and_establishes_admin_session() {
+    let (server, base, _cookie, _ports) = bank_server().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let login_page = client.get(format!("{base}/watch")).send().await.unwrap();
+    let page = login_page.text().await.unwrap();
+    assert!(page.contains("name=\"csrf\""));
+    let response = client
+        .post(format!("{base}/watch/login"))
+        .header("origin", &base)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("csrf=qb-csrf&password=Question-bank-test-password-2026")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::SEE_OTHER);
+    assert!(response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("hyz_admin_session="));
+    assert_eq!(response.headers().get("location").unwrap(), "/watch");
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_authenticated_entry_lists_training_modules() {
+    let (server, base, cookie, _ports) = bank_server().await;
+    let page = reqwest::Client::new()
+        .get(format!("{base}/watch"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for title in ["模块训练", "专项练习", "资料分析", "判断推理", "数量关系"] {
+        assert!(page.contains(title), "missing {title}");
+    }
+    assert!(!page.contains("<script"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_login_rejects_foreign_origin_and_bad_csrf() {
+    let (server, base, _cookie, _ports) = bank_server().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for (origin, body) in [
+        (
+            "https://evil.example",
+            "csrf=qb-csrf&password=Question-bank-test-password-2026",
+        ),
+        (
+            base.as_str(),
+            "csrf=wrong&password=Question-bank-test-password-2026",
+        ),
+    ] {
+        let response = client
+            .post(format!("{base}/watch/login"))
+            .header("origin", origin)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(response.headers().get("set-cookie").is_none());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_direct_navigation_accepts_existing_session() {
+    let (server, base, cookie, _ports) = bank_server().await;
+    let page = reqwest::Client::new()
+        .get(format!("{base}/watch"))
+        .header("cookie", cookie)
+        .header("sec-fetch-site", "none")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("模块训练"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_question_bank_menu_requires_session_and_exposes_read_views() {
+    let (server, base, cookie, _ports) = bank_server().await;
+    let client = reqwest::Client::new();
+    let denied = client
+        .get(format!("{base}/watch/module"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+    for module in ["module", "drill"] {
+        let response = client
+            .get(format!("{base}/watch/{module}"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let text = response.text().await.unwrap();
+        for title in ["我的错题", "我的收藏", "练习记录"] {
+            assert!(text.contains(title));
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_favorites_list_reads_saved_question_bank_items() {
+    let (server, base, cookie, _ports, bank, _) = bank_server_fixture_with_ai(true, None).await;
+    bank.sync().await.unwrap();
+    bank.set_favorite("019a3d8e-1b32-7a60-9c83-f34217a6e210", true)
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .get(format!("{base}/watch/module/favorites"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let page = response.text().await.unwrap();
+    assert!(page.contains("示例卷"));
+    assert!(page.contains("019a3d8e-1b32-7a60-9c83-f34217a6e210"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_question_detail_shows_real_question_answer_and_explanation() {
+    let (server, base, cookie, _ports, bank, _) = bank_server_fixture_with_ai(true, None).await;
+    bank.sync().await.unwrap();
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{base}/watch/module/question/019a3d8e-1b32-7a60-9c83-f34217a6e210"
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let page = response.text().await.unwrap();
+    for text in ["题干。", "甲", "B", "秘密解析。", "共享材料。"] {
+        assert!(page.contains(text), "missing {text}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_question_options_are_rendered_as_markdown() {
+    let (server, base, cookie, _ports, bank, _) = bank_server_fixture_with_ai(true, None).await;
+    bank.sync().await.unwrap();
+    let page = reqwest::Client::new()
+        .get(format!(
+            "{base}/watch/module/question/019a3d8e-1b32-7a60-9c83-f34217a6e210"
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("<li>"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_history_navigates_to_its_questions() {
+    use hyz_things::domain::question_bank::{CreatePracticeRequest, PracticeMode};
+    let (server, base, cookie, _ports, bank, _) = bank_server_fixture_with_ai(true, None).await;
+    bank.sync().await.unwrap();
+    let session = bank
+        .create_practice(CreatePracticeRequest {
+            mode: PracticeMode::Module,
+            paper_id: None,
+            module: Some("资料分析".into()),
+            category: None,
+            collection_id: None,
+            filters: Default::default(),
+        })
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let list = client
+        .get(format!("{base}/watch/module/history"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(list.contains(&session.id));
+    assert!(list.contains("进行中"));
+    let detail = client
+        .get(format!("{base}/watch/module/record/{}", session.id))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(detail.contains("019a3d8e-1b32-7a60-9c83-f34217a6e210"));
+    assert!(detail.contains(&format!("?record={}", session.id)));
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_question_shows_saved_ai_review_and_follow_up() {
+    let (server, base, cookie, _ports, bank, pool) = bank_server_fixture_with_ai(true, None).await;
+    bank.sync().await.unwrap();
+    let id = "019a3d8e-1b32-7a60-9c83-f34217a6e210";
+    let fingerprint = bank.question_ai_locator(id).await.unwrap().stem_fingerprint;
+    sqlx::query("INSERT INTO question_ai_reviews(question_id,stem_fingerprint,thread_id,status,error,updated_at) VALUES(?,?,?, 'complete',NULL,1)")
+        .bind(id).bind(&fingerprint).bind("thread").execute(&pool).await.unwrap();
+    for (role, content) in [
+        ("assistant", "**AI 解题说明**"),
+        ("user", "为什么？"),
+        ("assistant", "因为选项 B"),
+    ] {
+        sqlx::query("INSERT INTO question_ai_messages(question_id,stem_fingerprint,role,content,created_at) VALUES(?,?,?,?,2)")
+            .bind(id).bind(&fingerprint).bind(role).bind(content).execute(&pool).await.unwrap();
+    }
+    let page = reqwest::Client::new()
+        .get(format!("{base}/watch/module/question/{id}"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for text in [
+        "AI 解析",
+        "<strong>AI 解题说明</strong>",
+        "为什么？",
+        "因为选项 B",
+    ] {
+        assert!(page.contains(text), "missing {text}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_module_history_includes_favorite_practice_sessions() {
+    use hyz_things::domain::question_bank::{CreatePracticeRequest, PracticeMode};
+    let (server, base, cookie, _ports, bank, _) = bank_server_fixture_with_ai(true, None).await;
+    bank.sync().await.unwrap();
+    bank.set_favorite("019a3d8e-1b32-7a60-9c83-f34217a6e210", true)
+        .await
+        .unwrap();
+    let session = bank
+        .create_practice(CreatePracticeRequest {
+            mode: PracticeMode::Favorite,
+            paper_id: None,
+            module: None,
+            category: None,
+            collection_id: None,
+            filters: Default::default(),
+        })
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let list = client
+        .get(format!("{base}/watch/module/history"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(list.contains(&session.id));
+    let record = client
+        .get(format!("{base}/watch/module/record/{}", session.id))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(record.status(), reqwest::StatusCode::OK);
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_bad_password_returns_readable_error_without_cookie() {
+    let (server, base, _cookie, _ports) = bank_server().await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/watch/login"))
+        .header("origin", &base)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("csrf=qb-csrf&password=incorrect")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(response.headers().get("set-cookie").is_none());
+    assert!(response.text().await.unwrap().contains("登录失败"));
+    server.abort();
+}
+
+struct WatchImageBank;
+#[async_trait]
+impl QuestionBankSourcePort for WatchImageBank {
+    async fn scan(&self, _: Vec<IndexedPaper>) -> Result<BankSnapshot, BankError> {
+        let name = format!("{}.png", "a".repeat(64));
+        let source = PAPER.replace(
+            "题干。",
+            &format!("题干。\n\n![示意图](hyz-bank-asset:{name})"),
+        );
+        Ok(BankSnapshot {
+            papers: vec![IndexedPaper::new(
+                "papers/a.md".into(),
+                "image-hash".into(),
+                parse(&source).unwrap(),
+            )],
+            generated_ids: 0,
+        })
+    }
+    async fn load(&self, _: IndexedPaper) -> Result<Document, BankError> {
+        let name = format!("{}.png", "a".repeat(64));
+        Ok(parse(&PAPER.replace(
+            "题干。",
+            &format!("题干。\n\n![示意图](hyz-bank-asset:{name})"),
+        ))
+        .unwrap())
+    }
+    async fn asset(&self, name: String) -> Result<BankAsset, BankError> {
+        if name == format!("{}.png", "a".repeat(64)) {
+            Ok(BankAsset {
+                content_type: "image/png",
+                contents: vec![
+                    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0,
+                    0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156,
+                    99, 0, 1, 0, 0, 5, 0, 1, 13, 10, 45, 180, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+                    96, 130,
+                ],
+            })
+        } else {
+            Err(BankError::NotFound)
+        }
+    }
+}
+
+#[derive(Default)]
+struct WatchImageRepository(Mutex<Vec<IndexedPaper>>);
+#[async_trait]
+impl QuestionBankRepositoryPort for WatchImageRepository {
+    async fn list(&self) -> Result<Vec<IndexedPaper>, BankError> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    async fn apply(&self, papers: Vec<IndexedPaper>) -> Result<(), BankError> {
+        *self.0.lock().unwrap() = papers;
+        Ok(())
+    }
+    async fn indexed_paper(&self, id: &str) -> Result<IndexedPaper, BankError> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|paper| paper.summary.id == id)
+            .cloned()
+            .ok_or(BankError::NotFound)
+    }
+    async fn question_contents(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<hyz_things::application::question_bank::PracticeContent>, BankError> {
+        let papers = self.0.lock().unwrap();
+        Ok(papers
+            .iter()
+            .flat_map(|paper| {
+                paper
+                    .content
+                    .questions
+                    .iter()
+                    .filter(|question| ids.contains(&question.id))
+                    .map(
+                        |question| hyz_things::application::question_bank::PracticeContent {
+                            paper_id: paper.summary.id.clone(),
+                            paper_title: paper.summary.title.clone(),
+                            source_hash: paper.hash.clone(),
+                            active: true,
+                            question: question.clone(),
+                            materials: paper.content.materials.clone(),
+                        },
+                    )
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn watch_question_images_load_through_authenticated_asset_route() {
+    use hyz_things::{
+        adapters::inbound::http::{app_with_admin_control_at_address, with_question_bank},
+        application::{admin::AdminApplication, status::PortalStatus},
+        domain::admin::{AdminLoginRequest, AdminPasswordChangeRequest, SecretString},
+    };
+    let auth = Arc::new(AuthPorts::default());
+    let admin =
+        Arc::new(AdminApplication::initialize(auth.clone(), auth.clone(), auth.clone()).unwrap());
+    let session = admin
+        .login(&AdminLoginRequest {
+            password: SecretString::new("admin"),
+        })
+        .unwrap()
+        .token;
+    admin
+        .change_password(
+            &session,
+            &AdminPasswordChangeRequest {
+                current_password: SecretString::new("admin"),
+                new_password: SecretString::new("Question-bank-test-password-2026"),
+            },
+        )
+        .unwrap();
+    let repo = Arc::new(WatchImageRepository::default());
+    let bank = Arc::new(QuestionBankApplication::new(Arc::new(WatchImageBank), repo));
+    bank.sync().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = with_question_bank(
+        app_with_admin_control_at_address(
+            PortalStatus::new(auth.clone()),
+            auth,
+            admin,
+            "csrf".into(),
+            address.ip().to_string().parse().unwrap(),
+            address.port(),
+        ),
+        Some(bank),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{address}");
+    let cookie = format!("hyz_admin_session={}", session.expose());
+    let client = reqwest::Client::new();
+    let page = client
+        .get(format!(
+            "{base}/watch/module/question/019a3d8e-1b32-7a60-9c83-f34217a6e210"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let asset = format!("/api/v1/question-bank/assets/{}.png", "a".repeat(64));
+    assert!(page.contains(&asset));
+    assert_eq!(
+        client
+            .get(format!("{base}{asset}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let image = client
+        .get(format!("{base}{asset}"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(image.status(), reqwest::StatusCode::OK);
+    assert_eq!(image.headers()["content-type"], "image/png");
+    assert_eq!(&image.bytes().await.unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_reads_do_not_modify_study_data_and_reject_cross_site_requests() {
+    let (server, base, cookie, _ports, bank, _) = bank_server_fixture_with_ai(true, None).await;
+    bank.sync().await.unwrap();
+    let id = "019a3d8e-1b32-7a60-9c83-f34217a6e210";
+    bank.set_favorite(id, true).await.unwrap();
+    let before = bank.data_version().await.unwrap();
+    let client = reqwest::Client::new();
+    for path in [
+        "/watch/module/favorites".to_owned(),
+        format!("/watch/module/question/{id}"),
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base}{path}"))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}{path}"))
+                .header("cookie", &cookie)
+                .header("sec-fetch-site", "cross-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(before, bank.data_version().await.unwrap());
+    assert!(bank.favorite(id).await.unwrap().favorite);
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_reports_unavailable_ai_service_instead_of_an_empty_list() {
+    let (server, base, cookie, _ports) = bank_server().await;
+    let response = reqwest::Client::new()
+        .get(format!("{base}/watch/data-analysis/history"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.text().await.unwrap().contains("练习记录暂不可用"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_wrong_list_reads_actual_incorrect_attempts() {
+    use hyz_things::domain::question_bank::{CreatePracticeRequest, PracticeMode};
+    let (server, base, cookie, _ports, bank, _) = bank_server_fixture_with_ai(true, None).await;
+    bank.sync().await.unwrap();
+    let session = bank
+        .create_practice(CreatePracticeRequest {
+            mode: PracticeMode::Module,
+            paper_id: None,
+            module: Some("资料分析".into()),
+            category: None,
+            collection_id: None,
+            filters: Default::default(),
+        })
+        .await
+        .unwrap();
+    let id = "019a3d8e-1b32-7a60-9c83-f34217a6e210";
+    bank.save_practice_answer(&session.id, id, vec!["A".into()])
+        .await
+        .unwrap();
+    bank.submit_practice(&session.id).await.unwrap();
+    let page = reqwest::Client::new()
+        .get(format!("{base}/watch/module/wrong"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains(id));
+    assert!(page.contains("示例卷"));
+    server.abort();
+}
