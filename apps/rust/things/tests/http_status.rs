@@ -15,7 +15,7 @@ use hyz_contract::router::{ControlOperation, ControlResult};
 use hyz_things::{
     adapters::{
         inbound::http::{app, app_with_control, app_with_control_and_allowed_origins},
-        outbound::portal_config::parse_allowed_origins,
+        outbound::portal_config::parse_public_config,
     },
     application::{
         ports::{PortalControlError, PortalControlHandler},
@@ -419,8 +419,9 @@ async fn configured_https_origin_allows_mutation_and_keeps_port_exact() {
                 server_control,
                 "csrf-test".to_owned(),
                 address.port(),
-                parse_allowed_origins("ALIYUN_DOMAIN=example.invalid\nALIYUN_RR=things\n", 8080)
-                    .expect("derive configured public origin"),
+                parse_public_config("ALIYUN_DOMAIN=example.invalid\nALIYUN_RR=things\n", 8080)
+                    .expect("derive configured public origin")
+                    .allowed_origins,
             ),
         )
         .await

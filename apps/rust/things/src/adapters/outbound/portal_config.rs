@@ -4,10 +4,19 @@ use url::Url;
 const ENV_PATH: &str = "/userdata/hyz-things/.env";
 const MAX_ENV_BYTES: u64 = 16 * 1024;
 
-pub fn load_allowed_origins(listener_port: u16) -> Result<Vec<String>, &'static str> {
+/// Public HTTPS identity derived from the shared Things environment file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortalPublicConfig {
+    pub hostname: Option<String>,
+    pub allowed_origins: Vec<String>,
+}
+
+pub fn load_public_config(listener_port: u16) -> Result<PortalPublicConfig, &'static str> {
     let metadata = match fs::symlink_metadata(ENV_PATH) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PortalPublicConfig::default())
+        }
         Err(_) => return Err("Things .env cannot be read"),
     };
     if !metadata.is_file()
@@ -19,10 +28,13 @@ pub fn load_allowed_origins(listener_port: u16) -> Result<Vec<String>, &'static 
         return Err("Things .env must be a root-owned private regular file");
     }
     let input = fs::read_to_string(ENV_PATH).map_err(|_| "Things .env cannot be read")?;
-    parse_allowed_origins(&input, listener_port)
+    parse_public_config(&input, listener_port)
 }
 
-pub fn parse_allowed_origins(input: &str, listener_port: u16) -> Result<Vec<String>, &'static str> {
+pub fn parse_public_config(
+    input: &str,
+    listener_port: u16,
+) -> Result<PortalPublicConfig, &'static str> {
     let mut domain = None;
     let mut record = None;
     let mut public_port = None;
@@ -46,7 +58,7 @@ pub fn parse_allowed_origins(input: &str, listener_port: u16) -> Result<Vec<Stri
         *slot = Some(unquote(value.trim())?.to_owned());
     }
     let (domain, record) = match (domain, record) {
-        (None, None) => return Ok(Vec::new()),
+        (None, None) => return Ok(PortalPublicConfig::default()),
         (Some(domain), Some(record)) => (domain, record),
         _ => return Err("Things public hostname configuration is incomplete"),
     };
@@ -69,9 +81,12 @@ pub fn parse_allowed_origins(input: &str, listener_port: u16) -> Result<Vec<Stri
     if hostname.len() > 253 || public_port == 0 {
         return Err("Things public origin is invalid");
     }
-    Ok(vec![parse_https_origin(&format!(
-        "https://{hostname}:{public_port}"
-    ))?])
+    Ok(PortalPublicConfig {
+        allowed_origins: vec![parse_https_origin(&format!(
+            "https://{hostname}:{public_port}"
+        ))?],
+        hostname: Some(hostname),
+    })
 }
 
 fn valid_hostname_labels(value: &str) -> bool {
@@ -126,20 +141,25 @@ mod tests {
             ("example.net", "router", "router.example.net"),
         ] {
             let input = format!("ALIYUN_DOMAIN={domain}\nALIYUN_RR={rr}\n");
-            assert_eq!(
-                parse_allowed_origins(&input, 8080).unwrap(),
-                [format!("https://{host}:8080")]
-            );
+            let config = parse_public_config(&input, 8080).unwrap();
+            assert_eq!(config.hostname.as_deref(), Some(host));
+            assert_eq!(config.allowed_origins, [format!("https://{host}:8080")]);
         }
     }
 
     #[test]
     fn public_port_can_describe_an_https_reverse_proxy() {
         let input = "ALIYUN_DOMAIN=example.invalid\nALIYUN_RR=home\nHYZ_THINGS_PUBLIC_PORT=443\n";
-        assert_eq!(
-            parse_allowed_origins(input, 8080).unwrap(),
-            ["https://home.example.invalid"]
-        );
+        let config = parse_public_config(input, 8080).unwrap();
+        assert_eq!(config.hostname.as_deref(), Some("home.example.invalid"));
+        assert_eq!(config.allowed_origins, ["https://home.example.invalid"]);
+    }
+
+    #[test]
+    fn exposes_the_hostname_for_sni_selection() {
+        let config =
+            parse_public_config("ALIYUN_DOMAIN=example.invalid\nALIYUN_RR=things\n", 8080).unwrap();
+        assert_eq!(config.hostname.as_deref(), Some("things.example.invalid"));
     }
 
     #[test]
@@ -154,7 +174,7 @@ mod tests {
             "ALIYUN_DOMAIN=example.invalid\nALIYUN_RR=home\nHYZ_THINGS_PUBLIC_PORT=bad\n",
         ] {
             assert!(
-                parse_allowed_origins(input, 8080).is_err(),
+                parse_public_config(input, 8080).is_err(),
                 "accepted unsafe configuration"
             );
         }
@@ -162,8 +182,8 @@ mod tests {
 
     #[test]
     fn absent_target_produces_no_additional_origins() {
-        assert!(parse_allowed_origins("OTHER_SETTING=value\n", 8080)
-            .unwrap()
-            .is_empty());
+        let config = parse_public_config("OTHER_SETTING=value\n", 8080).unwrap();
+        assert_eq!(config.hostname, None);
+        assert!(config.allowed_origins.is_empty());
     }
 }

@@ -18,7 +18,7 @@ use hyz_things::{
             flashcard_source::FilesystemFlashcardSource,
             flashcard_sqlite::SqliteFlashcardRepository,
             logic_judgment::LogicJudgmentService,
-            portal_config::load_allowed_origins,
+            portal_config::load_public_config,
             quantitative_relations::QuantitativeRelationsService,
             question_bank_ai::QuestionBankAiService,
             question_bank_source::FilesystemQuestionBankSource,
@@ -229,7 +229,7 @@ async fn run_daemon() -> Result<(), Box<dyn Error>> {
     let port = std::env::var("HYZ_THINGS_HTTP_PORT")
         .map(|value| value.parse::<u16>())
         .unwrap_or(Ok(DEFAULT_HTTP_PORT))?;
-    let additional_allowed_origins = load_allowed_origins(port).map_err(std::io::Error::other)?;
+    let public_config = load_public_config(port).map_err(std::io::Error::other)?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut shutdown_rx = shutdown_rx;
@@ -248,7 +248,7 @@ async fn run_daemon() -> Result<(), Box<dyn Error>> {
         .data
         .as_ref()
         .and_then(|router| router.public_ipv6_address);
-    let tls = PortalTls::load_or_generate(public_ipv6)?;
+    let tls = PortalTls::load_or_generate(public_ipv6, public_config.hostname.as_deref())?;
     let tls_acceptor = tls.acceptor();
     // 全新开机时 /run/hyz-things 不存在（热部署工具会创建它，掩盖了裸机启动
     // 路径）；守护进程自己建立运行时目录再写就绪标记。
@@ -405,7 +405,7 @@ async fn run_daemon() -> Result<(), Box<dyn Error>> {
         data_analysis,
         logic_judgment,
         quantitative_relations,
-        additional_allowed_origins,
+        public_config.allowed_origins,
     );
     let app = with_ai_practice_agent(app, ai_practice_agent);
     let app = with_ai_practice(app, ai_practice);
