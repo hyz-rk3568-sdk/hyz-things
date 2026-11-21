@@ -157,6 +157,7 @@ test('watch shows saved AI practice favorites, history, cards, and AI review', a
       await cardFront.locator('summary').click();
       await expect(cardFront.getByText('基期量公式？')).toBeVisible();
       await expect(cardFront.locator('img')).toBeVisible();
+      await expect(cardFront.locator('img')).toHaveAttribute('src', /\/api\/v1\/study\/assets\/images\/watch-rich\.png/);
       await expect.poll(() => cardFront.locator('img').evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
       const cardImageBox = await cardFront.locator('img').boundingBox();
       expect(cardImageBox!.width).toBeGreaterThan(100);
@@ -224,9 +225,10 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
   await watch.getByRole('link', { name: /练习记录 ·/ }).first().click();
   await watch.getByRole('link', { name: /1 · quantitative模拟题/ }).click();
   await expect(watch.locator('.katex').first()).toBeVisible();
-  const firstOption = watch.locator('.watch-option').first();
+  const firstOption = watch.locator('.watch-options li').first();
   await expect(firstOption).toContainText('A. 甲');
   await expect(firstOption.locator('p')).toHaveCount(0);
+  await expect(watch.locator('.watch-answer')).toBeVisible();
   const longFormula = watch.locator('.watch-fold[open] .katex-display').last();
   await expect(longFormula).toBeVisible();
   expect(await longFormula.evaluate(element => element.scrollWidth > element.clientWidth)).toBeTruthy();

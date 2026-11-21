@@ -28,6 +28,7 @@ fn study_image(source: &str, destination: &str) -> Option<String> {
         return None;
     }
     let (directory, _) = source.rsplit_once('/').unwrap_or(("", source));
+    let directory = directory.strip_prefix("flashcards/").unwrap_or(directory);
     let mut segments = directory
         .split('/')
         .filter(|segment| !segment.is_empty())
@@ -1152,17 +1153,17 @@ pub(super) async fn ai_item(
         body.push_str(&markdown(text));
     }
     if let Some(options) = question.get("options").and_then(|v| v.as_array()) {
-        body.push_str(r#"<div class="watch-options">"#);
+        body.push_str(r#"<ul class="watch-options">"#);
         for (n, option) in options.iter().enumerate() {
             if let Some(text) = option.as_str() {
                 body.push_str(&format!(
-                    r#"<div class="watch-option">{}. {}</div>"#,
+                    r#"<li>{}. {}</li>"#,
                     char::from(b'A' + u8::try_from(n.min(25)).unwrap_or(0)),
                     inline_markdown(text)
                 ));
             }
         }
-        body.push_str("</div>");
+        body.push_str("</ul>");
     }
     if let Some(answer) = question
         .get("correct_index")
@@ -1171,7 +1172,7 @@ pub(super) async fn ai_item(
         .filter(|v| *v < 26)
     {
         body.push_str(&format!(
-            "<h2>答案</h2><p>{}</p>",
+            "<h2>答案</h2><p class=\"watch-answer\">{}</p>",
             char::from(b'A' + answer)
         ));
     }
@@ -1368,7 +1369,7 @@ pub(super) async fn login(
 
 #[cfg(test)]
 mod tests {
-    use super::{append_review, inline_markdown, markdown};
+    use super::{append_review, inline_markdown, markdown, study_image};
 
     #[test]
     fn markdown_escapes_raw_html_and_unsafe_destinations() {
@@ -1378,6 +1379,17 @@ mod tests {
         assert!(!rendered.contains("<script>"));
         assert!(!rendered.contains("javascript:"));
         assert!(!rendered.contains("https://evil.example"));
+    }
+
+    #[test]
+    fn card_source_images_strip_the_logical_flashcards_prefix() {
+        assert_eq!(
+            study_image(
+                "flashcards/用户整理/数量关系/计数概率与最值/错题/cards.md",
+                "../../../../images/chart.png"
+            ),
+            Some("/api/v1/study/assets/images/chart.png".into())
+        );
     }
 
     #[test]

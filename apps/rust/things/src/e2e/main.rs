@@ -1715,6 +1715,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cards_root = fixture_root.join("cards");
     fs::create_dir_all(cards_root.join("判断推理/逻辑判断"))?;
     fs::create_dir_all(cards_root.join("资料分析"))?;
+    fs::create_dir_all(cards_root.join("images"))?;
+    fs::write(cards_root.join("images/watch-rich.png"), E2E_WATCH_IMAGE)?;
     fs::create_dir_all(cards_root.join("用户整理/资料分析/增长率"))?;
     fs::create_dir_all(cards_root.join("用户整理/资料分析/分数比较大小"))?;
     fs::create_dir_all(cards_root.join("用户整理/数量关系/方程比例与应用"))?;
@@ -1734,7 +1736,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 **公式**：$B=\frac{A}{1+r}$
 
-![配图](hyz-bank-asset:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png)
+![配图](../images/watch-rich.png)
 
 | 指标名称 | 2018 年数值 | 2019 年数值 | 同比增长率 | 基期值 $A$ | 计算式 $B=A/(1+r)$ |
 | --- | ---: | ---: | ---: | ---: | --- |
