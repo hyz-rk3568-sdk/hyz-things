@@ -135,6 +135,11 @@ test('watch shows saved AI practice favorites, history, cards, and AI review', a
       expect(tableLayout.tableWidth).toBeGreaterThanOrEqual(tableLayout.wrapperWidth - 1);
       expect(tableLayout.wrapperScrollWidth).toBeGreaterThanOrEqual(tableLayout.tableWidth - 1);
       expect(tableLayout.firstCellWidth).toBeGreaterThanOrEqual(50);
+      const scrolled = await watch.locator('.watch-table').first().evaluate(element => {
+        element.scrollLeft = 60;
+        return element.scrollLeft;
+      });
+      expect(scrolled).toBeGreaterThan(0);
       const aiFold = watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' });
       await expect(aiFold.getByRole('heading', { name: '解析' })).toBeVisible();
       await expect(aiFold.locator('li').filter({ hasText: '蓝色标记间隔 5' })).toBeVisible();
