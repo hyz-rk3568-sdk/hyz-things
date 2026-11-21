@@ -3544,6 +3544,7 @@ async fn watch_question_detail_shows_real_question_answer_and_explanation() {
     for text in ["题干。", "甲", "B", "秘密解析。", "共享材料。"] {
         assert!(page.contains(text), "missing {text}");
     }
+    assert!(page.contains("<details class=\"watch-fold\" open><summary>原始解析</summary>"));
     server.abort();
 }
 
@@ -3641,6 +3642,13 @@ async fn watch_question_shows_saved_ai_review_and_follow_up() {
     ] {
         assert!(page.contains(text), "missing {text}");
     }
+    let explanation = page
+        .find("<details class=\"watch-fold\" open><summary>原始解析</summary>")
+        .expect("open original explanation");
+    let ai = page
+        .find("<details class=\"watch-fold\"><summary>AI 解析与追问</summary>")
+        .expect("collapsed AI review");
+    assert!(explanation < ai);
     server.abort();
 }
 

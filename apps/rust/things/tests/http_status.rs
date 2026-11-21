@@ -1186,6 +1186,16 @@ async fn watch_logic_history_and_question_use_the_real_application_port() {
     assert!(question.contains("<strong>保存的 AI 解析</strong>"));
     assert!(question.contains("共享练习材料"));
     assert!(question.contains("关联卡片正面"));
+    let explanation = question
+        .find("<details class=\"watch-fold\" open><summary>原始解析</summary>")
+        .expect("open original explanation");
+    let ai = question
+        .find("<details class=\"watch-fold\"><summary>AI 解析与追问</summary>")
+        .expect("collapsed AI review");
+    let card = question
+        .find("<details class=\"watch-fold\"><summary>卡片正面</summary>")
+        .expect("collapsed card");
+    assert!(explanation < ai && ai < card);
     assert!(
         question.contains("/api/v1/study/assets/%E8%B5%84%E6%96%99%E5%88%86%E6%9E%90/images/a.png")
     );
@@ -1276,6 +1286,45 @@ impl hyz_things::application::ai_practice::AiPracticeAgentPort for WatchAgent {
     {
         tokio::sync::broadcast::channel(1).1
     }
+}
+
+#[tokio::test]
+async fn watch_math_assets_are_served_same_origin() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let control: Arc<dyn PortalControlHandler> = Arc::new(FakeControl::default());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app(read_status(control)))
+            .await
+            .unwrap()
+    });
+    for (path, marker) in [
+        ("/watch/katex.js", "katex"),
+        ("/watch/katex.css", ".katex"),
+        ("/watch/math.js", "watch-math"),
+    ] {
+        let response = tokio::task::spawn_blocking(move || http_request(address, "GET", path))
+            .await
+            .unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "{path}: {response}"
+        );
+        assert!(response.contains(marker), "{path} is missing {marker}");
+    }
+    let missing = tokio::task::spawn_blocking(move || {
+        http_request(address, "GET", "/watch/fonts/not-a-font.woff2")
+    })
+    .await
+    .unwrap();
+    assert!(missing.starts_with("HTTP/1.1 404 Not Found"));
+    let page = tokio::task::spawn_blocking(move || http_request(address, "GET", "/watch"))
+        .await
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(page.contains("script-src 'self'"));
+    assert!(!page.contains("script-src 'none'"));
+    server.abort();
 }
 
 #[tokio::test]

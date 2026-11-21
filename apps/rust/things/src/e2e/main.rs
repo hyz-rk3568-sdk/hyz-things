@@ -1872,6 +1872,21 @@ const PRACTICE_FIXTURE_IDS: [&str; 3] = [
     "019a31b7-8c42-7c16-a6d1-000000000103",
 ];
 const PRACTICE_FIXTURE_CARD: &str = "019a31b7-8c42-7c16-a6d1-0c1f0f34c823";
+const PRACTICE_FIXTURE_RICH_EXPLANATION: &str = r##"练习解析
+
+$m=\frac{3n}{7}$
+
+$$\sqrt{3}$$
+
+$$x_1+x_2+x_3+x_4+x_5+x_6+x_7+x_8+x_9+x_{10}+x_{11}+x_{12}+x_{13}+x_{14}+x_{15}+x_{16}=123456789$$
+
+| 年份 | 产量 | 销量 | 库存 | 单价 | 金额 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2019 | 3 | 7 | 11 | 13 | 17 |
+
+```svg
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><rect width="120" height="40" fill="#eef"/><text x="8" y="24">chart</text></svg>
+```"##;
 
 async fn clear_practice_rows(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -1937,7 +1952,12 @@ async fn seed_ai_practice_fixtures(
         (1, "logic_judgment_runs", "formal"),
         (2, "quantitative_relations_runs", "quantitative"),
     ] {
-        let mut generated = serde_json::json!({"target_id":PRACTICE_FIXTURE_CARD,"kind":kind,"question":format!("{kind}模拟题"),"options":["甲","乙","丙","丁"],"correct_index":0,"explanation":"练习解析"});
+        let explanation = if kind == "quantitative" {
+            PRACTICE_FIXTURE_RICH_EXPLANATION
+        } else {
+            "练习解析"
+        };
+        let mut generated = serde_json::json!({"target_id":PRACTICE_FIXTURE_CARD,"kind":kind,"question":format!("{kind}模拟题"),"options":["甲","乙","丙","丁"],"correct_index":0,"explanation":explanation});
         if kind == "quantitative" {
             generated["diagram_required"] = false.into();
         }

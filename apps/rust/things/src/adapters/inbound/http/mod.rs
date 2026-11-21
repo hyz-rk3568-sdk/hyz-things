@@ -743,6 +743,10 @@ fn app_with_assets(
     Router::new()
         .route("/watch", get(watch::entry))
         .route("/watch/style.css", get(watch::style))
+        .route("/watch/katex.css", get(watch::katex_style))
+        .route("/watch/katex.js", get(watch::katex_script))
+        .route("/watch/math.js", get(watch::math_script))
+        .route("/watch/fonts/{font}", get(watch::font))
         .route("/watch/{module}", get(watch::module))
         .route("/watch/{module}/{view}", get(watch::list))
         .route("/watch/{module}/question/{id}", get(watch::question))
@@ -3278,7 +3282,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
             "no-referrer"
         }),
     );
-    headers.insert("content-security-policy", HeaderValue::from_static(if watch_path { "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'" } else { CSP }));
+    headers.insert("content-security-policy", HeaderValue::from_static(if watch_path { "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'" } else { CSP }));
     headers.insert(
         "permissions-policy",
         // 摄像头对讲（全双工）需要浏览器麦克风：`microphone` 仅对本源开放，

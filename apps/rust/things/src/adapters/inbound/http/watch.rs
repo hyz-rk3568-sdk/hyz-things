@@ -3,6 +3,9 @@ use axum::{
     extract::Form,
     response::{Html, Redirect},
 };
+use pulldown_cmark::{html::push_html, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
+
+const STYLE: &str = include_str!("watch.css");
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -56,71 +59,321 @@ fn study_image(source: &str, destination: &str) -> Option<String> {
 }
 
 fn markdown_with_card_source(source: &str, card_source: Option<&str>) -> String {
-    use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser, Tag};
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let events = Parser::new_ext(source, options).map(|event| match event {
-        Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
-        Event::Start(Tag::Image {
-            link_type,
-            dest_url,
-            title,
-            id,
-        }) => {
-            let name = if let Some(name) = dest_url.strip_prefix("hyz-bank-asset:") {
-                Some(name)
-            } else if !dest_url.contains([':', '\\', '\0', '?', '#'])
-                && dest_url.split('/').any(|segment| segment == "assets")
+    let source = normalize_latex_delimiters(source);
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_MATH;
+    let parsed = Parser::new_ext(&source, options).collect::<Vec<_>>();
+    let mut events = Vec::with_capacity(parsed.len());
+    let mut index = 0;
+    while index < parsed.len() {
+        match &parsed[index] {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if info
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|language| language.eq_ignore_ascii_case("svg")) =>
             {
-                dest_url.rsplit('/').next()
-            } else {
-                None
-            };
-            let safe = name
-                .filter(|name| crate::application::question_bank::images::asset_type(name).is_ok())
-                .map(|name| format!("/api/v1/question-bank/assets/{name}"))
-                .or_else(|| card_source.and_then(|source| study_image(source, &dest_url)))
-                .unwrap_or_default();
+                let mut svg = String::new();
+                let mut cursor = index + 1;
+                while cursor < parsed.len() {
+                    match &parsed[cursor] {
+                        Event::Text(text) => svg.push_str(text),
+                        Event::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+                let closed = cursor < parsed.len();
+                if closed && crate::domain::svg::safe_svg(&svg) {
+                    events.push(Event::InlineHtml(CowStr::Boxed(
+                        format!(r#"<div class="watch-diagram">{svg}</div>"#).into_boxed_str(),
+                    )));
+                    index = cursor + 1;
+                    continue;
+                }
+                if closed {
+                    events.push(Event::InlineHtml(CowStr::Borrowed(
+                        r#"<p class="watch-note">此 SVG 不符合安全绘图格式，已保留源码。</p>"#,
+                    )));
+                }
+                let end = if closed { cursor + 1 } else { parsed.len() };
+                events.extend(parsed[index..end].iter().cloned());
+                index = end;
+                continue;
+            }
+            Event::InlineMath(latex) => {
+                events.push(math_event(latex, false));
+                index += 1;
+                continue;
+            }
+            Event::DisplayMath(latex) => {
+                events.push(math_event(latex, true));
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        match parsed[index].clone() {
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                events.push(Event::Text(CowStr::Boxed(raw.to_string().into_boxed_str())));
+            }
             Event::Start(Tag::Image {
                 link_type,
-                dest_url: CowStr::from(safe),
+                dest_url,
                 title,
                 id,
-            })
-        }
-        Event::Start(Tag::Link {
-            link_type,
-            dest_url,
-            title,
-            id,
-        }) => {
-            let safe = if dest_url.starts_with('/')
-                && !dest_url.starts_with("//")
-                && !dest_url.contains('\\')
-            {
-                dest_url
-            } else {
-                CowStr::Borrowed("")
-            };
+            }) => {
+                let name = if let Some(name) = dest_url.strip_prefix("hyz-bank-asset:") {
+                    Some(name)
+                } else if !dest_url.contains([':', '\\', '\0', '?', '#'])
+                    && dest_url.split('/').any(|segment| segment == "assets")
+                {
+                    dest_url.rsplit('/').next()
+                } else {
+                    None
+                };
+                let safe = name
+                    .filter(|name| {
+                        crate::application::question_bank::images::asset_type(name).is_ok()
+                    })
+                    .map(|name| format!("/api/v1/question-bank/assets/{name}"))
+                    .or_else(|| card_source.and_then(|source| study_image(source, &dest_url)))
+                    .unwrap_or_default();
+                events.push(Event::Start(Tag::Image {
+                    link_type,
+                    dest_url: CowStr::from(safe),
+                    title,
+                    id,
+                }));
+            }
             Event::Start(Tag::Link {
                 link_type,
-                dest_url: safe,
+                dest_url,
                 title,
                 id,
-            })
+            }) => {
+                let safe = if dest_url.starts_with('/')
+                    && !dest_url.starts_with("//")
+                    && !dest_url.contains('\\')
+                {
+                    dest_url
+                } else {
+                    CowStr::Borrowed("")
+                };
+                events.push(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: safe,
+                    title,
+                    id,
+                }));
+            }
+            other => events.push(other),
         }
-        other => other,
-    });
+        index += 1;
+    }
     let mut result = String::new();
-    push_html(&mut result, events);
+    push_html(&mut result, events.into_iter());
+    for alignment in ["left", "center", "right"] {
+        for cell in ["th", "td"] {
+            result = result.replace(
+                &format!("<{cell} style=\"text-align: {alignment}\">"),
+                &format!("<{cell} class=\"watch-align-{alignment}\">"),
+            );
+        }
+    }
+    result = result.replace("<table>", r#"<div class="watch-table"><table>"#);
+    result = result.replace("</table>", "</table></div>");
     result
 }
 
+fn math_event(latex: &str, display: bool) -> Event<'static> {
+    let class = if display {
+        "watch-math watch-math-display"
+    } else {
+        "watch-math watch-math-inline"
+    };
+    let rendered = mathml(latex, display)
+        .map(|mathml| {
+            format!(
+                r#"<span class="{class}" data-latex="{}">{mathml}</span>"#,
+                escape(latex)
+            )
+        })
+        .unwrap_or_else(|| format!(r#"<span class="watch-math-raw">{}</span>"#, escape(latex)));
+    Event::InlineHtml(CowStr::Boxed(rendered.into_boxed_str()))
+}
+
+fn mathml(latex: &str, display: bool) -> Option<String> {
+    let style = if display {
+        latex2mathml::DisplayStyle::Block
+    } else {
+        latex2mathml::DisplayStyle::Inline
+    };
+    let mathml = latex2mathml::latex_to_mathml(latex, style).ok()?;
+    // The converter writes bare comparison operators as raw text nodes.
+    let mathml = mathml
+        .replace("<mo><</mo>", "<mo>&lt;</mo>")
+        .replace("<mo>></mo>", "<mo>&gt;</mo>");
+    safe_mathml(&mathml).then_some(mathml)
+}
+
+fn safe_mathml(source: &str) -> bool {
+    const MATHML_NAMESPACE: &str = "http://www.w3.org/1998/Math/MathML";
+    const ALLOWED_ELEMENTS: &[&str] = &[
+        "math",
+        "mfrac",
+        "mi",
+        "mn",
+        "mo",
+        "mover",
+        "mroot",
+        "mrow",
+        "mspace",
+        "msqrt",
+        "mstyle",
+        "msub",
+        "msubsup",
+        "msup",
+        "mtable",
+        "mtd",
+        "mtext",
+        "mtr",
+        "munder",
+        "munderover",
+    ];
+    const ALLOWED_ATTRIBUTES: &[&str] = &[
+        "columnalign",
+        "display",
+        "displaystyle",
+        "mathvariant",
+        "stretchy",
+        "width",
+    ];
+    if source.len() > 32_768 {
+        return false;
+    }
+    let Ok(document) = roxmltree::Document::parse(source) else {
+        return false;
+    };
+    let root = document.root_element();
+    if root.tag_name().name() != "math" || root.tag_name().namespace() != Some(MATHML_NAMESPACE) {
+        return false;
+    }
+    root.descendants()
+        .filter(|node| node.is_element())
+        .all(|node| {
+            let tag = node.tag_name();
+            if tag.namespace() != Some(MATHML_NAMESPACE) || !ALLOWED_ELEMENTS.contains(&tag.name())
+            {
+                return false;
+            }
+            node.attributes().all(|attribute| {
+                ALLOWED_ATTRIBUTES.contains(&attribute.name())
+                    && !attribute.value().contains(['<', '>', '&'])
+                    && !attribute.value().to_ascii_lowercase().contains("url(")
+            })
+        })
+}
+
+fn opens_fence(line: &str) -> Option<(char, usize)> {
+    let marker = line.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let length = line.chars().take_while(|c| *c == marker).count();
+    (length >= 3).then_some((marker, length))
+}
+
+fn closes_fence(line: &str, marker: char, length: usize) -> bool {
+    let run = line.chars().take_while(|c| *c == marker).count();
+    run >= length && line.chars().skip(run).all(|c| c.is_whitespace())
+}
+
+/// AI replies often write `\(...\)` and `\[...\]`; normalize those to the
+/// dollar delimiters that pulldown-cmark math mode understands. Fenced and
+/// indented code keep their literal source.
+fn normalize_latex_delimiters(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut fence: Option<(char, usize)> = None;
+    for line in source.split_inclusive('\n') {
+        let indent = line.chars().take_while(|c| *c == ' ').count();
+        let trimmed = line.trim_start_matches(' ');
+        if let Some((marker, length)) = fence {
+            output.push_str(line);
+            if closes_fence(trimmed, marker, length) {
+                fence = None;
+            }
+            continue;
+        }
+        if indent <= 3 {
+            if let Some((marker, length)) = opens_fence(trimmed) {
+                fence = Some((marker, length));
+                output.push_str(line);
+                continue;
+            }
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            output.push_str(line);
+        } else {
+            output.push_str(&normalize_inline_latex(line));
+        }
+    }
+    output
+}
+
+fn normalize_inline_latex(line: &str) -> String {
+    let chars = line.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(line.len());
+    let mut code_ticks = 0usize;
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '`' {
+            let mut end = index;
+            while end < chars.len() && chars[end] == '`' {
+                end += 1;
+            }
+            let run = end - index;
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if code_ticks == run {
+                code_ticks = 0;
+            }
+            output.extend(chars[index..end].iter());
+            index = end;
+            continue;
+        }
+        if chars[index] == '\\' && code_ticks == 0 {
+            let mut end = index;
+            while end < chars.len() && chars[end] == '\\' {
+                end += 1;
+            }
+            let count = end - index;
+            if count % 2 == 1 && end < chars.len() && matches!(chars[end], '(' | ')' | '[' | ']') {
+                output.extend(std::iter::repeat_n('\\', count - 1));
+                output.push_str(if matches!(chars[end], '(' | ')') {
+                    "$"
+                } else {
+                    "$$"
+                });
+                index = end + 1;
+                continue;
+            }
+            output.extend(std::iter::repeat_n('\\', count));
+            index = end;
+            continue;
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    output
+}
+
 fn append_review<'a>(body: &mut String, messages: impl IntoIterator<Item = (&'a str, &'a str)>) {
-    body.push_str("<h2>AI 解析与追问</h2>");
+    body.push_str("<details class=\"watch-fold\"><summary>AI 解析与追问</summary>");
     for (role, content) in messages {
         let role = if role == "user" { "提问" } else { "AI" };
         body.push_str(&format!("<h3>{role}</h3>{}", markdown(content)));
     }
+    body.push_str("</details>");
 }
 
 fn history_time(timestamp: i64) -> String {
@@ -153,8 +406,21 @@ async fn authorize_watch_read(state: &AppState, headers: &HeaderMap) -> Result<(
 }
 
 fn page(title: &str, body: &str) -> Html<String> {
+    page_with_math(title, body, false)
+}
+
+fn math_page(title: &str, body: &str) -> Html<String> {
+    page_with_math(title, body, true)
+}
+
+fn page_with_math(title: &str, body: &str, math: bool) -> Html<String> {
+    let assets = if math {
+        r#"<link rel="stylesheet" href="/watch/katex.css"><script defer src="/watch/katex.js"></script><script defer src="/watch/math.js"></script>"#
+    } else {
+        ""
+    };
     Html(format!(
-        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><link rel="stylesheet" href="/watch/style.css"></head><body><main>{body}</main></body></html>"#,
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><style>{STYLE}</style>{assets}</head><body><main>{body}</main></body></html>"#,
         escape(title)
     ))
 }
@@ -187,6 +453,57 @@ pub(super) async fn style() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         include_str!("watch.css"),
+    )
+}
+
+pub(super) async fn katex_style() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, DEFAULT_ASSET_CACHE_CONTROL),
+        ],
+        include_bytes!("../../../../frontend/katex/katex.min.css").as_slice(),
+    )
+}
+
+pub(super) async fn katex_script() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, DEFAULT_ASSET_CACHE_CONTROL),
+        ],
+        include_bytes!("../../../../frontend/katex/katex.min.js").as_slice(),
+    )
+}
+
+pub(super) async fn math_script() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, DEFAULT_ASSET_CACHE_CONTROL),
+        ],
+        include_str!("watch-math.js"),
+    )
+}
+
+pub(super) async fn font(
+    State(state): State<AppState>,
+    Path(font): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if font.is_empty()
+        || font.contains("..")
+        || !font
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_-.".contains(character))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    asset_response(
+        &state.assets,
+        &format!("fonts/{font}"),
+        &headers,
+        IMMUTABLE_ASSET_CACHE_CONTROL,
     )
 }
 
@@ -400,6 +717,7 @@ pub(super) async fn question(
         detail.item.number
     );
     for material in detail.materials {
+        body.push_str("<h2>材料</h2>");
         body.push_str(&markdown(&material.markdown));
     }
     let answer = if detail.correct_answer.is_empty() {
@@ -413,7 +731,7 @@ pub(super) async fn question(
         markdown(&detail.explanation)
     };
     body.push_str(&format!(
-        "{}{}<h2>答案</h2><p>{answer}</p><h2>解析</h2>{explanation}",
+        "{}{}<h2>答案</h2><p class=\"watch-answer\">{answer}</p><details class=\"watch-fold\" open><summary>原始解析</summary>{explanation}</details>",
         markdown(&detail.question.stem),
         markdown(&detail.question.options_markdown)
     ));
@@ -443,7 +761,7 @@ pub(super) async fn question(
         }
         body.push_str("</nav>");
     }
-    page("题目详情", &body).into_response()
+    math_page("题目详情", &body).into_response()
 }
 
 pub(super) async fn record(
@@ -780,43 +1098,15 @@ pub(super) async fn ai_item(
             char::from(b'A' + answer)
         ));
     }
-    for (key, title) in [
-        ("explanation", "解析"),
-        ("front", "卡片正面"),
-        ("back", "卡片背面"),
-    ] {
-        if let Some(text) = question
-            .get(key)
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-        {
-            let rendered = if matches!(key, "front" | "back") {
-                markdown_with_card_source(
-                    text,
-                    question.get("card_path").and_then(|value| value.as_str()),
-                )
-            } else {
-                markdown(text)
-            };
-            body.push_str(&format!("<h2>{title}</h2>{rendered}"));
-        }
-    }
-    if let Some(card) = question.get("related_card") {
-        for (key, title) in [("front", "卡片正面"), ("back", "卡片背面")] {
-            if let Some(text) = card
-                .get(key)
-                .and_then(|value| value.as_str())
-                .filter(|value| !value.is_empty())
-            {
-                body.push_str(&format!(
-                    "<h2>{title}</h2>{}",
-                    markdown_with_card_source(
-                        text,
-                        question.get("card_path").and_then(|value| value.as_str())
-                    )
-                ));
-            }
-        }
+    if let Some(text) = question
+        .get("explanation")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+    {
+        body.push_str(&format!(
+            "<details class=\"watch-fold\" open><summary>原始解析</summary>{}</details>",
+            markdown(text)
+        ));
     }
     if let Some(axum::Extension(agent)) = agent {
         use crate::domain::ai_practice::{AiPracticeModule, AiPracticeQuestionId};
@@ -845,6 +1135,38 @@ pub(super) async fn ai_item(
             Err(_) => body.push_str("<p>AI 解析暂不可用</p>"),
         }
     }
+    for (key, title) in [("front", "卡片正面"), ("back", "卡片背面")] {
+        if let Some(text) = question
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+        {
+            body.push_str(&format!(
+                "<details class=\"watch-fold\"><summary>{title}</summary>{}</details>",
+                markdown_with_card_source(
+                    text,
+                    question.get("card_path").and_then(|value| value.as_str()),
+                )
+            ));
+        }
+    }
+    if let Some(card) = question.get("related_card") {
+        for (key, title) in [("front", "卡片正面"), ("back", "卡片背面")] {
+            if let Some(text) = card
+                .get(key)
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+            {
+                body.push_str(&format!(
+                    "<details class=\"watch-fold\"><summary>{title}</summary>{}</details>",
+                    markdown_with_card_source(
+                        text,
+                        question.get("card_path").and_then(|value| value.as_str())
+                    )
+                ));
+            }
+        }
+    }
     let total = result
         .get("questions")
         .and_then(|value| value.as_array())
@@ -863,7 +1185,7 @@ pub(super) async fn ai_item(
         ));
     }
     body.push_str("</nav>");
-    page("题目详情", &body).into_response()
+    math_page("题目详情", &body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -961,5 +1283,61 @@ mod tests {
         let image = format!("{}.png", "a".repeat(64));
         let rendered = markdown(&format!("![图](../../assets/{image})"));
         assert!(rendered.contains(&format!("/api/v1/question-bank/assets/{image}")));
+    }
+
+    #[test]
+    fn markdown_renders_inline_and_display_math_as_mathml() {
+        let rendered = markdown(r"设 $m=\frac{3n}{7}$，则 $$\sqrt{3}$$");
+        assert!(rendered.contains("<math"), "{rendered}");
+        assert!(rendered.contains("<mfrac>"), "{rendered}");
+        assert!(rendered.contains("<msqrt>"), "{rendered}");
+        assert!(
+            rendered.contains(r#"data-latex="m=\frac{3n}{7}""#),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn markdown_accepts_backslash_latex_delimiters() {
+        let rendered = markdown(r"\(a^2\) 与 \[b^2\]");
+        assert!(rendered.contains("<msup>"), "{rendered}");
+        assert!(rendered.contains("<math"), "{rendered}");
+    }
+
+    #[test]
+    fn markdown_does_not_emit_raw_html_from_latex_text() {
+        let rendered = markdown(r"$\text{</mtext><script>alert(1)</script>}$");
+        assert!(!rendered.contains("<script>"), "{rendered}");
+    }
+
+    #[test]
+    fn markdown_renders_safe_svg_fences_inline() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#;
+        let rendered = markdown(&format!("```svg\n{svg}\n```"));
+        assert!(
+            rendered.contains(r#"<div class="watch-diagram">"#),
+            "{rendered}"
+        );
+        assert!(rendered.contains("<rect"), "{rendered}");
+        assert!(!rendered.contains("language-svg"), "{rendered}");
+    }
+
+    #[test]
+    fn markdown_keeps_unsafe_svg_fences_as_escaped_code() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+        let rendered = markdown(&format!("```svg\n{svg}\n```"));
+        assert!(rendered.contains("不符合安全绘图格式"), "{rendered}");
+        assert!(!rendered.contains("<script>"), "{rendered}");
+    }
+
+    #[test]
+    fn markdown_wraps_tables_and_moves_alignment_to_classes() {
+        let rendered = markdown("| 年份 | 产量 |\n| --- | ---: |\n| 2019 | 3 |");
+        assert!(
+            rendered.contains(r#"<div class="watch-table">"#),
+            "{rendered}"
+        );
+        assert!(rendered.contains("watch-align-right"), "{rendered}");
+        assert!(!rendered.contains("style="), "{rendered}");
     }
 }

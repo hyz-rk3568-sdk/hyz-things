@@ -68,6 +68,7 @@ test('watch login and read-only question navigation work without JavaScript', as
 });
 
 test('watch shows saved AI practice favorites, history, cards, and AI review', async ({ page, browser, request }) => {
+  test.setTimeout(90_000);
   await resetHarness(request);
   const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as { sessions: string[] };
   await loginAsAdmin(page);
@@ -94,12 +95,70 @@ test('watch shows saved AI practice favorites, history, cards, and AI review', a
     await watch.getByRole('link', { name: '我的收藏' }).click();
     await watch.getByRole('link', { name: item.question }).click();
     await expect(watch.getByText(item.explanation)).toBeVisible();
+    const openState = await watch.evaluate(() => Array.from(document.querySelectorAll('details')).map(detail => [detail.querySelector('summary')?.textContent ?? '', detail.open] as const));
+    expect(openState).toContainEqual(['原始解析', true]);
+    expect(openState).toContainEqual(['AI 解析与追问', false]);
+    if (item.path === 'quantitative') {
+      expect(openState).toContainEqual(['卡片正面', false]);
+      expect(await watch.locator('main').innerText()).toMatch(/AI 解析与追问[\s\S]*卡片正面/);
+    }
+    await watch.locator('summary').filter({ hasText: 'AI 解析与追问' }).click();
     await expect(watch.getByText('按当前方法卡求解。')).toBeVisible();
     if (item.path === 'data-analysis') await expect(watch.getByText('共享统计材料')).toBeVisible();
+    if (item.path === 'quantitative') {
+      await expect(watch.locator('math').first()).toBeVisible();
+      await expect(watch.locator('math[display="block"]').first()).toBeVisible();
+      await expect(watch.locator('.watch-diagram svg')).toBeVisible();
+      await expect(watch.locator('.watch-table table')).toBeVisible();
+      expect(await watch.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBeTruthy();
+      expect(await watch.locator('.watch-table').evaluate(element => element.scrollWidth > element.clientWidth)).toBeTruthy();
+    }
     await watch.goto(`/watch/${item.path}/history`);
     await watch.getByRole('link', { name: /练习记录 ·/ }).first().click();
     await expect(watch.getByRole('link', { name: `1 · ${item.question}`, exact: true })).toBeVisible();
   }
+  await context.close();
+  expect((await request.delete(`${harnessOrigin}/ai-practice-fixtures`)).ok()).toBeTruthy();
+});
+
+test('watch renders math with KaTeX and keeps layered sections distinct', async ({ page, browser, request }, testInfo) => {
+  await resetHarness(request);
+  const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as { sessions: string[] };
+  await loginAsAdmin(page);
+  const { csrf_token } = await (await page.request.get('/api/v1/panel')).json() as { csrf_token: string };
+  const headers = { Origin: webOrigin, 'X-HYZ-CSRF': csrf_token };
+  const id = { module: 'quantitative_relations', session_id: seed.sessions[2], question: 0 };
+  expect((await page.request.post('/api/v1/study/ai-practice/agent/messages', { headers, data: { id, message: '请解释' } })).ok()).toBeTruthy();
+  const query = new URLSearchParams({ module: id.module, session_id: id.session_id, question: '0' });
+  await expect.poll(async () => (await (await page.request.get(`/api/v1/study/ai-practice/agent?${query}`)).json()).status).toBe('complete');
+  const context = await browser.newContext({ baseURL: webOrigin, viewport: { width: 200, height: 250 } });
+  await context.addCookies(await page.context().cookies());
+  const watch = await context.newPage();
+  const errors: string[] = [];
+  watch.on('pageerror', error => errors.push(error.message));
+  watch.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  await watch.goto('/watch/quantitative/history');
+  await watch.getByRole('link', { name: /练习记录 ·/ }).first().click();
+  await watch.getByRole('link', { name: /1 · quantitative模拟题/ }).click();
+  await expect(watch.locator('.katex').first()).toBeVisible();
+  const longFormula = watch.locator('.katex-display').last();
+  await expect(longFormula).toBeVisible();
+  expect(await longFormula.evaluate(element => element.scrollWidth > element.clientWidth)).toBeTruthy();
+  expect(await watch.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBeTruthy();
+  expect(await watch.evaluate(() => Array.from(document.querySelectorAll('img, svg, .katex-display, .watch-table')).filter(element => {
+    const rect = element.getBoundingClientRect();
+    return rect.left < -1 || rect.right > document.documentElement.clientWidth + 1;
+  }).length)).toBe(0);
+  await expect(watch.locator('.watch-fold[open] summary').filter({ hasText: '原始解析' })).toBeVisible();
+  await expect(watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' })).not.toHaveAttribute('open', '');
+  await expect(watch.locator('.watch-fold').filter({ hasText: '卡片正面' })).not.toHaveAttribute('open', '');
+  expect(await watch.locator('main').innerText()).toMatch(/原始解析[\s\S]*AI 解析与追问[\s\S]*卡片正面/);
+  await watch.locator('summary').filter({ hasText: 'AI 解析与追问' }).click();
+  await expect(watch.getByText('按当前方法卡求解。')).toBeVisible();
+  await expect(watch.locator('.watch-diagram svg')).toBeVisible();
+  await expect(watch.locator('.watch-table table')).toBeVisible();
+  await watch.screenshot({ path: testInfo.outputPath('watch-math.png'), fullPage: true });
+  expect(errors).toEqual([]);
   await context.close();
   expect((await request.delete(`${harnessOrigin}/ai-practice-fixtures`)).ok()).toBeTruthy();
 });
