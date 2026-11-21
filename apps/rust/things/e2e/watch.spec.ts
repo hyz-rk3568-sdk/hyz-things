@@ -78,7 +78,7 @@ test('watch login and read-only question navigation work without JavaScript', as
   expect((await request.put(`${harnessOrigin}/reset-question-bank`)).ok()).toBeTruthy();
 });
 
-test('watch shows saved AI practice favorites, history, cards, and AI review', async ({ page, browser, request }) => {
+test('watch shows saved AI practice favorites, history, cards, and AI review', async ({ page, browser, request }, testInfo) => {
   test.setTimeout(90_000);
   await resetHarness(request);
   const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as { sessions: string[] };
@@ -119,10 +119,49 @@ test('watch shows saved AI practice favorites, history, cards, and AI review', a
     if (item.path === 'quantitative') {
       await expect(watch.locator('math').first()).toBeVisible();
       await expect(watch.locator('math[display="block"]').first()).toBeVisible();
-      await expect(watch.locator('.watch-diagram svg')).toBeVisible();
-      await expect(watch.locator('.watch-table table')).toBeVisible();
+      await expect(watch.locator('.watch-diagram svg').first()).toBeVisible();
+      await expect(watch.locator('.watch-table table').first()).toBeVisible();
       expect(await watch.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBeTruthy();
-      expect(await watch.locator('.watch-table').evaluate(element => element.scrollWidth > element.clientWidth)).toBeTruthy();
+      const tableLayout = await watch.locator('.watch-table').first().evaluate(element => {
+        const table = element.querySelector('table')!;
+        const firstCell = table.querySelector('th, td')!;
+        return {
+          wrapperWidth: element.clientWidth,
+          wrapperScrollWidth: element.scrollWidth,
+          tableWidth: table.getBoundingClientRect().width,
+          firstCellWidth: firstCell.getBoundingClientRect().width,
+        };
+      });
+      expect(tableLayout.tableWidth).toBeGreaterThanOrEqual(tableLayout.wrapperWidth - 1);
+      expect(tableLayout.wrapperScrollWidth).toBeGreaterThanOrEqual(tableLayout.tableWidth - 1);
+      expect(tableLayout.firstCellWidth).toBeGreaterThanOrEqual(50);
+      const aiFold = watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' });
+      await expect(aiFold.getByRole('heading', { name: '解析' })).toBeVisible();
+      await expect(aiFold.locator('li').filter({ hasText: '蓝色标记间隔 5' })).toBeVisible();
+      await expect(aiFold.locator('img')).toBeVisible();
+      await expect.poll(() => aiFold.locator('img').evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+      const aiImageBox = await aiFold.locator('img').boundingBox();
+      expect(aiImageBox!.width).toBeGreaterThan(100);
+      expect(aiImageBox!.height).toBeGreaterThan(40);
+      expect(await aiFold.locator('table thead th').count()).toBe(8);
+      await expect(aiFold.locator('table math').first()).toBeVisible();
+      const cardFront = watch.locator('.watch-fold').filter({ hasText: '卡片正面' }).first();
+      await cardFront.locator('summary').click();
+      await expect(cardFront.getByText('基期量公式？')).toBeVisible();
+      await expect(cardFront.locator('img')).toBeVisible();
+      await expect.poll(() => cardFront.locator('img').evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+      const cardImageBox = await cardFront.locator('img').boundingBox();
+      expect(cardImageBox!.width).toBeGreaterThan(100);
+      expect(cardImageBox!.height).toBeGreaterThan(40);
+      await expect(cardFront.locator('.watch-diagram svg')).toBeVisible();
+      await expect(cardFront.locator('table')).toBeVisible();
+      await expect(cardFront.locator('table math').first()).toBeVisible();
+      await expect(cardFront.locator('math').first()).toBeVisible();
+      expect(await watch.evaluate(() => Array.from(document.querySelectorAll('img, svg, .watch-table, .katex-display')).filter(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.left < -1 || rect.right > document.documentElement.clientWidth + 1;
+      }).length)).toBe(0);
+      await watch.screenshot({ path: testInfo.outputPath('watch-ai-review-rich.png'), fullPage: true });
     }
     await watch.goto(`/watch/${item.path}/history`);
     await watch.getByRole('link', { name: /练习记录 ·/ }).first().click();
@@ -180,7 +219,7 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
   const firstOption = watch.locator('.watch-option').first();
   await expect(firstOption).toContainText('A. 甲');
   await expect(firstOption.locator('p')).toHaveCount(0);
-  const longFormula = watch.locator('.katex-display').last();
+  const longFormula = watch.locator('.watch-fold[open] .katex-display').last();
   await expect(longFormula).toBeVisible();
   expect(await longFormula.evaluate(element => element.scrollWidth > element.clientWidth)).toBeTruthy();
   expect(await watch.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBeTruthy();
@@ -202,7 +241,7 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
     expect(width).toBeGreaterThan(parentWidth - 25);
   }
   await expect(watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' }).locator('h3').filter({ hasText: 'AI' })).toHaveCount(1);
-  await expect(watch.locator('.watch-diagram svg')).toBeVisible();
+  await expect(watch.locator('.watch-diagram svg').first()).toBeVisible();
   const diagramInnerWidth = await watch.locator('.watch-diagram').first().evaluate(element => {
     const style = getComputedStyle(element);
     return element.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
@@ -214,7 +253,7 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
   const cardBox = await cardFold.boundingBox();
   const cardSummaryBox = await cardFold.locator('summary').boundingBox();
   expect(Math.abs(cardBox!.height - cardSummaryBox!.height)).toBeLessThan(3);
-  await expect(watch.locator('.watch-table table')).toBeVisible();
+  await expect(watch.locator('.watch-table table').first()).toBeVisible();
   await watch.screenshot({ path: testInfo.outputPath('watch-math.png'), fullPage: true });
   expect(errors).toEqual([]);
   await context.close();

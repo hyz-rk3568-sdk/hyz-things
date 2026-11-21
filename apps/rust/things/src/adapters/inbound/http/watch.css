@@ -24,10 +24,10 @@ input, button { max-width: 100%; font: inherit; }
 .watch-fold > :last-child { margin-bottom: 0; }
 img { max-width: 100%; height: auto; }
 svg { max-width: 100%; height: auto; }
-pre, table { max-width: 100%; overflow: auto; }
-.watch-table { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-.watch-table table { border-collapse: collapse; margin: .3rem 0; font-size: .85rem; }
-.watch-table th, .watch-table td { border: 1px solid #b8b8c4; padding: .12rem .32rem; white-space: nowrap; }
+pre { max-width: 100%; overflow: auto; }
+.watch-table { display: block; width: 100%; max-width: 100%; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.watch-table table { width: 100%; max-width: 100%; border-collapse: collapse; margin: .3rem 0; font-size: .85rem; table-layout: auto; }
+.watch-table th, .watch-table td { border: 1px solid #b8b8c4; padding: .12rem .32rem; white-space: normal; overflow-wrap: anywhere; word-break: break-word; min-width: 3.5rem; }
 .watch-align-left { text-align: left; }
 .watch-align-center { text-align: center; }
 .watch-align-right { text-align: right; }
