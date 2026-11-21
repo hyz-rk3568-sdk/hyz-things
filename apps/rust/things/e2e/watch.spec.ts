@@ -194,6 +194,13 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
   expect(await watch.locator('main').innerText()).toMatch(/原始解析[\s\S]*AI 解析与追问[\s\S]*卡片正面/);
   await watch.locator('summary').filter({ hasText: 'AI 解析与追问' }).click();
   await expect(watch.getByText('按当前方法卡求解。')).toBeVisible();
+  const foldWidths = await watch.locator('.watch-fold').evaluateAll(elements => elements.map(element => ({
+    width: element.getBoundingClientRect().width,
+    parentWidth: element.parentElement!.getBoundingClientRect().width,
+  })));
+  for (const { width, parentWidth } of foldWidths) {
+    expect(width).toBeGreaterThan(parentWidth - 25);
+  }
   await expect(watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' }).locator('h3').filter({ hasText: 'AI' })).toHaveCount(1);
   await expect(watch.locator('.watch-diagram svg')).toBeVisible();
   await expect(watch.locator('.watch-table table')).toBeVisible();
