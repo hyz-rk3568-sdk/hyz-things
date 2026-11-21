@@ -13,13 +13,14 @@ input, button { max-width: 100%; font: inherit; }
 .watch-answer { margin: .35rem 0; padding: .3rem .5rem; background: #edf7ef; border-left: 3px solid #3f8f52; font-weight: 600; }
 .watch-options { margin: .2rem 0; }
 .watch-option { margin: .15rem 0; }
-.watch-fold { display: block; width: 100%; margin: .65rem 0; padding: 0 .55rem .5rem; border: 1px solid #d8d8e0; border-radius: .45rem; background: #f7f5ff; box-sizing: border-box; overflow: hidden; }
-.watch-fold > summary { display: block; width: 100%; list-style: none; cursor: pointer; margin: 0 -.55rem; padding: .45rem .55rem; background: #ece7fb; color: #5941a9; font-weight: 600; box-sizing: border-box; }
+.watch-fold { display: block; width: 100%; margin: .65rem 0; padding: 0; border: 1px solid #d8d8e0; border-radius: .45rem; background: #f7f5ff; box-sizing: border-box; overflow: hidden; }
+.watch-fold[open] { padding-bottom: .5rem; }
+.watch-fold > summary { display: block; width: 100%; list-style: none; cursor: pointer; margin: 0; padding: .45rem .55rem; background: #ece7fb; color: #5941a9; font-weight: 600; box-sizing: border-box; }
 .watch-fold > summary::-webkit-details-marker { display: none; }
 .watch-fold > summary::before { content: "▸ "; }
 .watch-fold[open] > summary::before { content: "▾ "; }
 .watch-fold[open] > summary { border-bottom: 1px solid #d8d8e0; }
-.watch-fold > :not(summary) { margin-left: 0; margin-right: 0; max-width: 100%; box-sizing: border-box; }
+.watch-fold > :not(summary) { margin-left: .55rem; margin-right: .55rem; }
 .watch-fold > :last-child { margin-bottom: 0; }
 img { max-width: 100%; height: auto; }
 svg { max-width: 100%; height: auto; }
@@ -56,8 +57,17 @@ pre, table { max-width: 100%; overflow: auto; }
   padding: .1rem 0;
   -webkit-overflow-scrolling: touch;
 }
-.watch-diagram { margin: .4rem 0; }
-.watch-diagram svg { display: block; max-width: 100%; height: auto; }
+.watch-diagram {
+  display: flex;
+  justify-content: center;
+  margin: .5rem 0;
+  padding: .45rem;
+  border-radius: .5rem;
+  background: #fff;
+  box-sizing: border-box;
+}
+.watch-diagram svg { display: block; width: 100%; max-width: 100%; height: auto; }
+.watch-fold img { display: block; max-width: 100%; height: auto; margin: .4rem auto; }
 .watch-note { font-size: .85rem; opacity: .75; color: #555; }
 @media (prefers-color-scheme: dark) {
   :root { background: #282a36; color: #f8f8f2; }
