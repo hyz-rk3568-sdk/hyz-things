@@ -14,9 +14,11 @@ use hyz_things::{
         with_question_bank_ai, with_training_time,
     },
     adapters::outbound::{
+        data_analysis::DataAnalysisService,
         favorite_flashcard_source::FilesystemFavoriteFlashcardWriter,
         flashcard_source::FilesystemFlashcardSource, flashcard_sqlite::SqliteFlashcardRepository,
-        logic_judgment::LogicJudgmentService, question_bank_ai::QuestionBankAiService,
+        logic_judgment::LogicJudgmentService, quantitative_relations::QuantitativeRelationsService,
+        question_bank_ai::QuestionBankAiService,
         question_bank_sqlite::SqliteQuestionBankRepository, training_time::TrainingTimeService,
     },
     application::{
@@ -30,6 +32,7 @@ use hyz_things::{
             AdminCredentialStorePort, AdminRandomPort, ClockPort, InstalledAppsPort, PlatformError,
             PortalControlError, PortalControlHandler,
         },
+        quantitative_relations::QuantitativeRelationsPort,
         question_bank::{
             document::{self, Document},
             practice::{
@@ -1729,6 +1732,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await
         .map_err(std::io::Error::other)?;
     let logic_judgment = Some(Arc::new(logic_service) as Arc<dyn LogicJudgmentPort>);
+    let data_analysis = Some(Arc::new(
+        DataAnalysisService::new(practice_db.clone(), None).map_err(std::io::Error::other)?,
+    ));
+    let quantitative = QuantitativeRelationsService::new(practice_db.clone(), None)
+        .map_err(std::io::Error::other)?;
+    quantitative
+        .recover_interrupted()
+        .await
+        .map_err(std::io::Error::other)?;
+    let quantitative = Some(Arc::new(quantitative) as Arc<dyn QuantitativeRelationsPort>);
     let flashcards = Arc::new(FlashcardApplication::new(
         flashcard_source.clone(),
         Arc::new(flashcard_repository),
@@ -1750,6 +1763,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(flashcards.clone()),
         Some(flashcard_source),
         logic_judgment,
+        data_analysis,
+        quantitative,
     )?;
     let bank_repository = Arc::new(
         SqliteQuestionBankRepository::connect(&format!(
@@ -1871,6 +1886,12 @@ async fn clear_practice_rows(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error>
                 .execute(&mut *tx)
                 .await?;
         }
+        for table in ["logic_judgment_results", "quantitative_relations_results"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE run_id=?"))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
         for table in [
             "data_analysis_runs",
             "logic_judgment_runs",
@@ -1929,6 +1950,21 @@ async fn seed_ai_practice_fixtures(
             .execute(&control.practice_db)
             .await
             .map_err(|error| harness_internal_error(error.to_string()))?;
+        let results_table = if index == 1 {
+            "logic_judgment_results"
+        } else {
+            "quantitative_relations_results"
+        };
+        for question_no in 0..10 {
+            let sql = format!("INSERT INTO {results_table}(run_id,question_no,card_id,was_answered,is_correct) VALUES(?,?,?,1,1)");
+            sqlx::query(&sql)
+                .bind(PRACTICE_FIXTURE_IDS[index])
+                .bind(question_no)
+                .bind(PRACTICE_FIXTURE_CARD)
+                .execute(&control.practice_db)
+                .await
+                .map_err(|error| harness_internal_error(error.to_string()))?;
+        }
     }
     Ok(Json(
         serde_json::json!({"sessions":PRACTICE_FIXTURE_IDS,"card":PRACTICE_FIXTURE_CARD}),

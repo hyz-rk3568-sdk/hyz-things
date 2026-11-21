@@ -1,0 +1,965 @@
+use super::*;
+use axum::{
+    extract::Form,
+    response::{Html, Redirect},
+};
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn markdown(source: &str) -> String {
+    markdown_with_card_source(source, None)
+}
+
+fn study_image(source: &str, destination: &str) -> Option<String> {
+    if source.contains(['\\', '\0'])
+        || destination.is_empty()
+        || destination.starts_with('/')
+        || destination.contains([':', '\\', '\0', '?', '#'])
+    {
+        return None;
+    }
+    let (directory, _) = source.rsplit_once('/').unwrap_or(("", source));
+    let mut segments = directory
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if segments
+        .iter()
+        .any(|segment| matches!(*segment, "." | ".."))
+    {
+        return None;
+    }
+    for segment in destination.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            value => segments.push(value),
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let encoded = segments
+        .into_iter()
+        .map(|segment| url::form_urlencoded::byte_serialize(segment.as_bytes()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(format!("/api/v1/study/assets/{encoded}"))
+}
+
+fn markdown_with_card_source(source: &str, card_source: Option<&str>) -> String {
+    use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser, Tag};
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    let events = Parser::new_ext(source, options).map(|event| match event {
+        Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => {
+            let name = if let Some(name) = dest_url.strip_prefix("hyz-bank-asset:") {
+                Some(name)
+            } else if !dest_url.contains([':', '\\', '\0', '?', '#'])
+                && dest_url.split('/').any(|segment| segment == "assets")
+            {
+                dest_url.rsplit('/').next()
+            } else {
+                None
+            };
+            let safe = name
+                .filter(|name| crate::application::question_bank::images::asset_type(name).is_ok())
+                .map(|name| format!("/api/v1/question-bank/assets/{name}"))
+                .or_else(|| card_source.and_then(|source| study_image(source, &dest_url)))
+                .unwrap_or_default();
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url: CowStr::from(safe),
+                title,
+                id,
+            })
+        }
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => {
+            let safe = if dest_url.starts_with('/')
+                && !dest_url.starts_with("//")
+                && !dest_url.contains('\\')
+            {
+                dest_url
+            } else {
+                CowStr::Borrowed("")
+            };
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url: safe,
+                title,
+                id,
+            })
+        }
+        other => other,
+    });
+    let mut result = String::new();
+    push_html(&mut result, events);
+    result
+}
+
+fn append_review<'a>(body: &mut String, messages: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    body.push_str("<h2>AI 解析与追问</h2>");
+    for (role, content) in messages {
+        let role = if role == "user" { "提问" } else { "AI" };
+        body.push_str(&format!("<h3>{role}</h3>{}", markdown(content)));
+    }
+}
+
+fn history_time(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(timestamp)
+        .map(|value| {
+            value
+                .with_timezone(
+                    &chrono::FixedOffset::east_opt(8 * 3600).expect("valid fixed offset"),
+                )
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "时间未知".to_owned())
+}
+
+fn history_matches(module: &str, mode: &crate::domain::question_bank::PracticeMode) -> bool {
+    (module == "drill") == matches!(mode, crate::domain::question_bank::PracticeMode::Drill)
+}
+
+async fn authorize_watch_read(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok());
+    if fetch_site.is_some_and(|value| value != "same-origin" && value != "none") {
+        return Err(forbidden_json());
+    }
+    require_admin(state, headers, AdminRequirement::Normal)
+        .await
+        .map(|_| ())
+}
+
+fn page(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title><link rel="stylesheet" href="/watch/style.css"></head><body><main>{body}</main></body></html>"#,
+        escape(title)
+    ))
+}
+
+pub(super) async fn entry(State(state): State<AppState>, headers: HeaderMap) -> Html<String> {
+    if authorize_watch_read(&state, &headers).await.is_ok() {
+        let mut body = String::from("<h1>专项训练</h1><nav>");
+        for (path, title) in [
+            ("module", "模块训练"),
+            ("drill", "专项练习"),
+            ("data-analysis", "资料分析"),
+            ("logic", "判断推理"),
+            ("quantitative", "数量关系"),
+        ] {
+            body.push_str(&format!(r#"<a href="/watch/{path}">{title}</a>"#));
+        }
+        body.push_str("</nav>");
+        return page("专项训练", &body);
+    }
+    page(
+        "手表登录",
+        &format!(
+            r#"<h1>手表登录</h1><form method="post" action="/watch/login"><input type="hidden" name="csrf" value="{}"><label>管理员密码 <input name="password" type="password" required></label><button>登录</button></form>"#,
+            escape(&state.csrf_token)
+        ),
+    )
+}
+
+pub(super) async fn style() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("watch.css"),
+    )
+}
+
+pub(super) async fn module(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(module): Path<String>,
+) -> Response {
+    if let Err(response) = authorize_watch_read(&state, &headers).await {
+        return response;
+    }
+    let title = match module.as_str() {
+        "module" => "模块训练",
+        "drill" => "专项练习",
+        "logic" => "判断推理",
+        "quantitative" => "数量关系",
+        "data-analysis" => "资料分析",
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let mut body = format!(r#"<a href="/watch">‹ 返回</a><h1>{title}</h1><nav>"#);
+    for (view, label) in [
+        ("wrong", "我的错题"),
+        ("favorites", "我的收藏"),
+        ("history", "练习记录"),
+    ] {
+        if view == "wrong" && !matches!(module.as_str(), "module" | "drill") {
+            continue;
+        }
+        body.push_str(&format!(r#"<a href="/watch/{module}/{view}">{label}</a>"#));
+    }
+    body.push_str("</nav>");
+    page(title, &body).into_response()
+}
+
+pub(super) async fn list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((module, view)): Path<(String, String)>,
+    bank: Option<axum::Extension<Arc<crate::application::question_bank::QuestionBankApplication>>>,
+    favorites: Option<axum::Extension<Arc<crate::application::ai_practice::AiPracticeFavorites>>>,
+) -> Response {
+    if let Err(response) = authorize_watch_read(&state, &headers).await {
+        return response;
+    }
+    if matches!(module.as_str(), "logic" | "quantitative" | "data-analysis") {
+        return ai_list(
+            &state,
+            &module,
+            &view,
+            favorites.map(|axum::Extension(service)| service),
+        )
+        .await;
+    }
+    if !matches!(module.as_str(), "module" | "drill") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(axum::Extension(bank)) = bank else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "题库暂不可用"),
+        )
+            .into_response();
+    };
+    if view == "history" {
+        let Ok(sessions) = bank.practice_history().await else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                page("读取失败", "练习记录暂不可用"),
+            )
+                .into_response();
+        };
+        let mut body = format!(r#"<a href="/watch/{module}">‹ 返回</a><h1>练习记录</h1><nav>"#);
+        let mut count = 0;
+        for session in sessions {
+            let belongs = history_matches(&module, &session.mode);
+            if !belongs || uuid::Uuid::parse_str(&session.id).is_err() {
+                continue;
+            }
+            count += 1;
+            let label = session
+                .collection_title
+                .as_deref()
+                .or(session.module.as_deref())
+                .unwrap_or("练习记录");
+            let status = match session.status.as_str() {
+                "active" => "进行中",
+                "completed" => "已完成",
+                _ => "状态未知",
+            };
+            body.push_str(&format!(
+                r#"<a href="/watch/{module}/record/{}">{} · {} 题<br><small>{} · {status}</small></a>"#,
+                session.id, escape(label), session.items.len(), history_time(session.created_at)
+            ));
+        }
+        if count == 0 {
+            body.push_str("<p>暂无记录</p>");
+        }
+        body.push_str("</nav>");
+        return page("练习记录", &body).into_response();
+    }
+    let (mode, title) = match view.as_str() {
+        "wrong" => (
+            crate::domain::question_bank::PracticeMode::Wrong,
+            "我的错题",
+        ),
+        "favorites" => (
+            crate::domain::question_bank::PracticeMode::Favorite,
+            "我的收藏",
+        ),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let result = bank
+        .practice_browse(mode, None, None, None, &Default::default())
+        .await;
+    let Ok(items) = result else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "题库暂不可用"),
+        )
+            .into_response();
+    };
+    let mut body = format!(r#"<a href="/watch/{module}">‹ 返回</a><h1>{title}</h1><nav>"#);
+    if items.is_empty() {
+        body.push_str("<p>暂无内容</p>");
+    }
+    for item in items {
+        if uuid::Uuid::parse_str(&item.question_id).is_err() {
+            continue;
+        }
+        body.push_str(&format!(
+            r#"<a href="/watch/{module}/question/{}">{} · 第 {} 题</a>"#,
+            item.question_id,
+            escape(&item.paper_title),
+            item.number
+        ));
+    }
+    body.push_str("</nav>");
+    page(title, &body).into_response()
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QuestionNavigation {
+    record: Option<String>,
+}
+
+pub(super) async fn question(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((module, id)): Path<(String, String)>,
+    axum::extract::Query(navigation): axum::extract::Query<QuestionNavigation>,
+    bank: Option<axum::Extension<Arc<crate::application::question_bank::QuestionBankApplication>>>,
+    ai: Option<
+        axum::Extension<Arc<crate::adapters::outbound::question_bank_ai::QuestionBankAiService>>,
+    >,
+) -> Response {
+    if let Err(response) = authorize_watch_read(&state, &headers).await {
+        return response;
+    }
+    if !matches!(module.as_str(), "module" | "drill") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(axum::Extension(bank)) = bank else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "题库暂不可用"),
+        )
+            .into_response();
+    };
+    let Ok(detail) = bank.practice_question_detail(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            page("读取失败", "题目不存在或暂不可用"),
+        )
+            .into_response();
+    };
+    let mut neighbors = None;
+    let back = if let Some(record) = navigation.record.as_deref() {
+        if uuid::Uuid::parse_str(record).is_err() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Ok(workspace) = bank.practice_workspace(record).await else {
+            return (
+                StatusCode::NOT_FOUND,
+                page("读取失败", "练习记录不存在或暂不可用"),
+            )
+                .into_response();
+        };
+        if !history_matches(&module, &workspace.session.mode) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let ids = workspace
+            .questions
+            .iter()
+            .map(|question| &question.item.question_id)
+            .collect::<Vec<_>>();
+        let Some(position) = ids.iter().position(|value| value.as_str() == id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        neighbors = Some((
+            record.to_owned(),
+            position.checked_sub(1).map(|i| ids[i].to_string()),
+            ids.get(position + 1).map(|id| id.to_string()),
+        ));
+        format!("/watch/{module}/record/{record}")
+    } else {
+        format!("/watch/{module}")
+    };
+    let mut body = format!(
+        r#"<a href="{back}">‹ 返回</a><h1>第 {} 题</h1>"#,
+        detail.item.number
+    );
+    for material in detail.materials {
+        body.push_str(&markdown(&material.markdown));
+    }
+    let answer = if detail.correct_answer.is_empty() {
+        "暂无答案".to_owned()
+    } else {
+        escape(&detail.correct_answer.join("、"))
+    };
+    let explanation = if detail.explanation.trim().is_empty() {
+        "<p>暂无解析</p>".to_owned()
+    } else {
+        markdown(&detail.explanation)
+    };
+    body.push_str(&format!(
+        "{}{}<h2>答案</h2><p>{answer}</p><h2>解析</h2>{explanation}",
+        markdown(&detail.question.stem),
+        markdown(&detail.question.options_markdown)
+    ));
+    if let Some(axum::Extension(ai)) = ai {
+        match ai.state(&id).await {
+            Ok(review) if !review.messages.is_empty() => {
+                append_review(
+                    &mut body,
+                    review
+                        .messages
+                        .iter()
+                        .map(|message| (message.role.as_str(), message.content.as_str())),
+                );
+            }
+            Ok(_) => {}
+            Err(_) => body.push_str("<p>AI 解析暂不可用</p>"),
+        }
+    }
+    if let Some((record, previous, next)) = neighbors {
+        body.push_str("<nav>");
+        for (label, target) in [("‹ 上一题", previous), ("下一题 ›", next)] {
+            if let Some(target) = target.filter(|id| uuid::Uuid::parse_str(id).is_ok()) {
+                body.push_str(&format!(
+                    r#"<a href="/watch/{module}/question/{target}?record={record}">{label}</a>"#
+                ));
+            }
+        }
+        body.push_str("</nav>");
+    }
+    page("题目详情", &body).into_response()
+}
+
+pub(super) async fn record(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((module, id)): Path<(String, String)>,
+    bank: Option<axum::Extension<Arc<crate::application::question_bank::QuestionBankApplication>>>,
+) -> Response {
+    if let Err(response) = authorize_watch_read(&state, &headers).await {
+        return response;
+    }
+    if matches!(module.as_str(), "logic" | "quantitative" | "data-analysis") {
+        return ai_record(&state, &module, &id).await;
+    }
+    if !matches!(module.as_str(), "module" | "drill") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(axum::Extension(bank)) = bank else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "题库暂不可用"),
+        )
+            .into_response();
+    };
+    let Ok(workspace) = bank.practice_workspace(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            page("读取失败", "练习记录不存在或暂不可用"),
+        )
+            .into_response();
+    };
+    let belongs = history_matches(&module, &workspace.session.mode);
+    if !belongs {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut body = format!(r#"<a href="/watch/{module}/history">‹ 返回</a><h1>练习记录</h1><nav>"#);
+    if workspace.questions.is_empty() {
+        body.push_str("<p>暂无题目</p>");
+    }
+    for question in workspace.questions {
+        if uuid::Uuid::parse_str(&question.item.question_id).is_err() {
+            continue;
+        }
+        body.push_str(&format!(
+            r#"<a href="/watch/{module}/question/{}?record={id}">{} · 第 {} 题</a>"#,
+            question.item.question_id,
+            escape(&question.paper_title),
+            question.item.number
+        ));
+    }
+    body.push_str("</nav>");
+    page("练习记录", &body).into_response()
+}
+
+async fn ai_history(state: &AppState, module: &str) -> Result<serde_json::Value, ()> {
+    match module {
+        "logic" => state
+            .logic_judgment
+            .as_ref()
+            .ok_or(())?
+            .execute(crate::application::logic_judgment::LogicJudgmentOperation::History)
+            .await
+            .map_err(|_| ()),
+        "quantitative" => state
+            .quantitative_relations
+            .as_ref()
+            .ok_or(())?
+            .execute(
+                crate::application::quantitative_relations::QuantitativeRelationsOperation::History,
+            )
+            .await
+            .map_err(|_| ()),
+        "data-analysis" => serde_json::to_value(
+            state
+                .data_analysis
+                .as_ref()
+                .ok_or(())?
+                .history()
+                .await
+                .map_err(|_| ())?,
+        )
+        .map_err(|_| ()),
+        _ => Err(()),
+    }
+}
+
+async fn ai_result(state: &AppState, module: &str, id: &str) -> Result<serde_json::Value, ()> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err(());
+    }
+    match module {
+        "logic" => state
+            .logic_judgment
+            .as_ref()
+            .ok_or(())?
+            .execute(
+                crate::application::logic_judgment::LogicJudgmentOperation::Result(id.to_owned()),
+            )
+            .await
+            .map_err(|_| ()),
+        "quantitative" => state
+            .quantitative_relations
+            .as_ref()
+            .ok_or(())?
+            .execute(
+                crate::application::quantitative_relations::QuantitativeRelationsOperation::Result(
+                    id.to_owned(),
+                ),
+            )
+            .await
+            .map_err(|_| ()),
+        "data-analysis" => serde_json::to_value(
+            state
+                .data_analysis
+                .as_ref()
+                .ok_or(())?
+                .result(id)
+                .await
+                .map_err(|_| ())?,
+        )
+        .map_err(|_| ()),
+        _ => Err(()),
+    }
+}
+
+async fn ai_list(
+    state: &AppState,
+    module: &str,
+    view: &str,
+    favorites: Option<Arc<crate::application::ai_practice::AiPracticeFavorites>>,
+) -> Response {
+    if view == "favorites" {
+        use crate::domain::ai_practice::AiPracticeModule;
+        let expected = match module {
+            "logic" => AiPracticeModule::LogicJudgment,
+            "quantitative" => AiPracticeModule::QuantitativeRelations,
+            "data-analysis" => AiPracticeModule::DataAnalysis,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        let Some(service) = favorites else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                page("读取失败", "收藏暂不可用"),
+            )
+                .into_response();
+        };
+        let Ok(items) = service.list().await else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                page("读取失败", "收藏暂不可用"),
+            )
+                .into_response();
+        };
+        let mut body = format!(r#"<a href="/watch/{module}">‹ 返回</a><h1>我的收藏</h1><nav>"#);
+        let mut count = 0;
+        for item in items
+            .into_iter()
+            .filter(|item| item.module == expected && item.is_valid())
+        {
+            if uuid::Uuid::parse_str(&item.session_id).is_err() {
+                continue;
+            }
+            count += 1;
+            let Ok(result) = ai_result(state, module, &item.session_id).await else {
+                body.push_str("<p>收藏题目暂不可用</p>");
+                continue;
+            };
+            let Some(question) = result
+                .get("questions")
+                .and_then(|v| v.as_array())
+                .and_then(|v| v.get(item.question))
+            else {
+                body.push_str("<p>收藏题目不存在</p>");
+                continue;
+            };
+            let title = question
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("题目");
+            body.push_str(&format!(
+                r#"<a href="/watch/{module}/item/{}/{}">{}</a>"#,
+                item.session_id,
+                item.question,
+                escape(title)
+            ));
+        }
+        if count == 0 {
+            body.push_str("<p>暂无收藏</p>");
+        }
+        body.push_str("</nav>");
+        return page("我的收藏", &body).into_response();
+    }
+    if view != "history" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(history) = ai_history(state, module).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "练习记录暂不可用"),
+        )
+            .into_response();
+    };
+    let Some(entries) = history.as_array() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "练习记录格式无效"),
+        )
+            .into_response();
+    };
+    let mut body = format!(r#"<a href="/watch/{module}">‹ 返回</a><h1>练习记录</h1><nav>"#);
+    if entries.is_empty() {
+        body.push_str("<p>暂无记录</p>");
+    }
+    for entry in entries {
+        let Some(id) = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+        else {
+            continue;
+        };
+        let total = entry.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+        let time = entry
+            .get("ended_at_ms")
+            .and_then(|value| value.as_i64())
+            .map(history_time)
+            .unwrap_or_else(|| "时间未知".to_owned());
+        body.push_str(&format!(
+            r#"<a href="/watch/{module}/record/{id}">练习记录 · {total} 题<br><small>{time}</small></a>"#
+        ));
+    }
+    body.push_str("</nav>");
+    page("练习记录", &body).into_response()
+}
+
+async fn ai_record(state: &AppState, module: &str, id: &str) -> Response {
+    let Ok(result) = ai_result(state, module, id).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "练习记录暂不可用"),
+        )
+            .into_response();
+    };
+    let Some(questions) = result.get("questions").and_then(|v| v.as_array()) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "题目格式无效"),
+        )
+            .into_response();
+    };
+    let mut body = format!(r#"<a href="/watch/{module}/history">‹ 返回</a><h1>练习记录</h1><nav>"#);
+    if questions.is_empty() {
+        body.push_str("<p>暂无题目</p>");
+    }
+    for (index, question) in questions.iter().enumerate() {
+        let title = question
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("题目");
+        body.push_str(&format!(
+            r#"<a href="/watch/{module}/item/{id}/{index}">{} · {}</a>"#,
+            index + 1,
+            escape(title)
+        ));
+    }
+    body.push_str("</nav>");
+    page("练习记录", &body).into_response()
+}
+
+pub(super) async fn ai_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((module, id, index)): Path<(String, String, usize)>,
+    agent: Option<axum::Extension<Arc<crate::application::ai_practice::AiPracticeAgent>>>,
+) -> Response {
+    if let Err(response) = authorize_watch_read(&state, &headers).await {
+        return response;
+    }
+    let Ok(result) = ai_result(&state, &module, &id).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            page("读取失败", "题目暂不可用"),
+        )
+            .into_response();
+    };
+    let Some(question) = result
+        .get("questions")
+        .and_then(|v| v.as_array())
+        .and_then(|items| items.get(index))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut body = format!(
+        r#"<a href="/watch/{module}/record/{id}">‹ 返回</a><h1>第 {} 题</h1>"#,
+        index + 1
+    );
+    if let Some(materials) = result.get("materials").and_then(|value| value.as_array()) {
+        let group = if module == "data-analysis" {
+            index / crate::domain::data_analysis::QUIZ_PER_GROUP
+        } else {
+            0
+        };
+        if let Some(text) = materials
+            .get(group)
+            .and_then(|value| value.get("text"))
+            .and_then(|value| value.as_str())
+        {
+            body.push_str("<h2>材料</h2>");
+            body.push_str(&markdown(text));
+        }
+    }
+    if let Some(text) = question.get("question").and_then(|v| v.as_str()) {
+        body.push_str(&markdown(text));
+    }
+    if let Some(options) = question.get("options").and_then(|v| v.as_array()) {
+        for (n, option) in options.iter().enumerate() {
+            if let Some(text) = option.as_str() {
+                body.push_str(&format!(
+                    "<div>{}. {}</div>",
+                    char::from(b'A' + u8::try_from(n.min(25)).unwrap_or(0)),
+                    markdown(text)
+                ));
+            }
+        }
+    }
+    if let Some(answer) = question
+        .get("correct_index")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|v| *v < 26)
+    {
+        body.push_str(&format!(
+            "<h2>答案</h2><p>{}</p>",
+            char::from(b'A' + answer)
+        ));
+    }
+    for (key, title) in [
+        ("explanation", "解析"),
+        ("front", "卡片正面"),
+        ("back", "卡片背面"),
+    ] {
+        if let Some(text) = question
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+        {
+            let rendered = if matches!(key, "front" | "back") {
+                markdown_with_card_source(
+                    text,
+                    question.get("card_path").and_then(|value| value.as_str()),
+                )
+            } else {
+                markdown(text)
+            };
+            body.push_str(&format!("<h2>{title}</h2>{rendered}"));
+        }
+    }
+    if let Some(card) = question.get("related_card") {
+        for (key, title) in [("front", "卡片正面"), ("back", "卡片背面")] {
+            if let Some(text) = card
+                .get(key)
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+            {
+                body.push_str(&format!(
+                    "<h2>{title}</h2>{}",
+                    markdown_with_card_source(
+                        text,
+                        question.get("card_path").and_then(|value| value.as_str())
+                    )
+                ));
+            }
+        }
+    }
+    if let Some(axum::Extension(agent)) = agent {
+        use crate::domain::ai_practice::{AiPracticeModule, AiPracticeQuestionId};
+        let module_kind = match module.as_str() {
+            "logic" => AiPracticeModule::LogicJudgment,
+            "quantitative" => AiPracticeModule::QuantitativeRelations,
+            "data-analysis" => AiPracticeModule::DataAnalysis,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        let question_id = AiPracticeQuestionId {
+            module: module_kind,
+            session_id: id.clone(),
+            question: index,
+        };
+        match agent.state(&question_id).await {
+            Ok(review) if !review.messages.is_empty() => {
+                append_review(
+                    &mut body,
+                    review
+                        .messages
+                        .iter()
+                        .map(|message| (message.role.as_str(), message.content.as_str())),
+                );
+            }
+            Ok(_) => {}
+            Err(_) => body.push_str("<p>AI 解析暂不可用</p>"),
+        }
+    }
+    let total = result
+        .get("questions")
+        .and_then(|value| value.as_array())
+        .map_or(0, Vec::len);
+    body.push_str("<nav>");
+    if index > 0 {
+        body.push_str(&format!(
+            r#"<a href="/watch/{module}/item/{id}/{}">‹ 上一题</a>"#,
+            index - 1
+        ));
+    }
+    if index + 1 < total {
+        body.push_str(&format!(
+            r#"<a href="/watch/{module}/item/{id}/{}">下一题 ›</a>"#,
+            index + 1
+        ));
+    }
+    body.push_str("</nav>");
+    page("题目详情", &body).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LoginForm {
+    csrf: String,
+    password: SecretString,
+}
+
+pub(super) async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    form: Result<Form<LoginForm>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    if !authorize_control_origin(&state, &headers, |value| {
+        value == "application/x-www-form-urlencoded"
+    }) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(Form(form)) = form else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !constant_time_equal(form.csrf.as_bytes(), state.csrf_token.as_bytes()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(admin) = state.admin.clone() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        admin.login(&AdminLoginRequest {
+            password: form.password,
+        })
+    })
+    .await;
+    let login = match result {
+        Ok(Ok(login)) => login,
+        Ok(Err(AdminError::RateLimited)) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                page(
+                    "登录失败",
+                    "尝试次数过多，请稍后重试。<p><a href=\"/watch\">返回登录</a></p>",
+                ),
+            )
+                .into_response()
+        }
+        Ok(Err(AdminError::Unavailable(_))) | Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                page(
+                    "登录失败",
+                    "认证服务暂不可用。<p><a href=\"/watch\">返回登录</a></p>",
+                ),
+            )
+                .into_response()
+        }
+        Ok(Err(_)) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                page(
+                    "登录失败",
+                    "密码不正确。<p><a href=\"/watch\">返回登录</a></p>",
+                ),
+            )
+                .into_response()
+        }
+    };
+    if login.must_change_password {
+        return (StatusCode::FORBIDDEN, "请先在门户修改初始密码").into_response();
+    }
+    let Some(cookie) = session_cookie(login.token.expose(), state.tls) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut response = Redirect::to("/watch").into_response();
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::markdown;
+
+    #[test]
+    fn markdown_escapes_raw_html_and_unsafe_destinations() {
+        let rendered = markdown("**重点** <script>alert(1)</script> [坏链接](javascript:alert%281%29) ![坏图](https://evil.example/a.png)");
+        assert!(rendered.contains("<strong>重点</strong>"));
+        assert!(rendered.contains("&lt;script&gt;"));
+        assert!(!rendered.contains("<script>"));
+        assert!(!rendered.contains("javascript:"));
+        assert!(!rendered.contains("https://evil.example"));
+    }
+
+    #[test]
+    fn markdown_rewrites_only_valid_local_question_bank_images() {
+        let image = format!("{}.png", "a".repeat(64));
+        let rendered = markdown(&format!("![图](../../assets/{image})"));
+        assert!(rendered.contains(&format!("/api/v1/question-bank/assets/{image}")));
+    }
+}
