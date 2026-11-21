@@ -18,6 +18,11 @@ test('watch login and read-only question navigation work without JavaScript', as
     mode: 'drill', paper_id: null, module: null, category: null, collection_id: 'xiaop-2026-shuliang', filters: {},
   } });
   expect(drillResponse.ok()).toBeTruthy();
+  const drill = await drillResponse.json() as { items: Array<{ question_id: string }> };
+  const secondFavorite = drill.items[1]?.question_id;
+  if (secondFavorite) {
+    expect((await page.request.post(`/api/v1/question-bank/practice/favorites/${secondFavorite}`, { headers, data: { favorite: true } })).ok()).toBeTruthy();
+  }
 
   const context = await browser.newContext({ baseURL: webOrigin, javaScriptEnabled: false, viewport: { width: 200, height: 250 } });
   const watch = await context.newPage();
@@ -33,6 +38,12 @@ test('watch login and read-only question navigation work without JavaScript', as
   await expect(watch.getByText('材料中的正确选项是什么？')).toBeVisible();
   await expect(watch.getByText('原始解析：B 是正确项。')).toBeVisible();
   await expect(watch.locator('li').filter({ hasText: '正确项' })).toBeVisible();
+  const favoriteNavigation = watch.locator('nav a').filter({ hasText: /上一题|下一题/ }).first();
+  await expect(favoriteNavigation).toHaveAttribute('href', /\?source=favorites/);
+  await favoriteNavigation.click();
+  await expect(watch).toHaveURL(/\?source=favorites/);
+  await watch.goBack();
+  await expect(watch.getByText('材料中的正确选项是什么？')).toBeVisible();
   expect(await watch.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBeTruthy();
   await watch.screenshot({ path: testInfo.outputPath('watch-mobile.png'), fullPage: true });
   await watch.goto('/watch/module/history');
@@ -121,6 +132,31 @@ test('watch shows saved AI practice favorites, history, cards, and AI review', a
   expect((await request.delete(`${harnessOrigin}/ai-practice-fixtures`)).ok()).toBeTruthy();
 });
 
+test('watch hides AI review when a favorite has none', async ({ page, browser, request }) => {
+  await resetHarness(request);
+  const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as { sessions: string[] };
+  await loginAsAdmin(page);
+  const { csrf_token } = await (await page.request.get('/api/v1/panel')).json() as { csrf_token: string };
+  const headers = { Origin: webOrigin, 'X-HYZ-CSRF': csrf_token };
+  const id = { module: 'quantitative_relations', session_id: seed.sessions[2], question: 0 };
+  expect((await page.request.post('/api/v1/study/ai-practice/favorites', { headers, data: { id, favorite: true } })).ok()).toBeTruthy();
+  const secondId = { ...id, question: 1 };
+  expect((await page.request.post('/api/v1/study/ai-practice/favorites', { headers, data: { id: secondId, favorite: true } })).ok()).toBeTruthy();
+  const context = await browser.newContext({ baseURL: webOrigin, viewport: { width: 200, height: 250 } });
+  await context.addCookies(await page.context().cookies());
+  const watch = await context.newPage();
+  await watch.goto('/watch/quantitative/favorites');
+  await watch.getByRole('link', { name: 'quantitative模拟题', exact: true }).first().click();
+  await expect(watch.locator('summary').filter({ hasText: 'AI 解析与追问' })).toHaveCount(0);
+  await expect(watch.locator('summary').filter({ hasText: '原始解析' })).toBeVisible();
+  const favoriteNavigation = watch.locator('nav a').filter({ hasText: /上一题|下一题/ }).first();
+  await expect(favoriteNavigation).toHaveAttribute('href', /\?source=favorites/);
+  await favoriteNavigation.click();
+  await expect(watch).toHaveURL(/\?source=favorites/);
+  await context.close();
+  expect((await request.delete(`${harnessOrigin}/ai-practice-fixtures`)).ok()).toBeTruthy();
+});
+
 test('watch renders math with KaTeX and keeps layered sections distinct', async ({ page, browser, request }, testInfo) => {
   await resetHarness(request);
   const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as { sessions: string[] };
@@ -141,6 +177,9 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
   await watch.getByRole('link', { name: /练习记录 ·/ }).first().click();
   await watch.getByRole('link', { name: /1 · quantitative模拟题/ }).click();
   await expect(watch.locator('.katex').first()).toBeVisible();
+  const firstOption = watch.locator('.watch-option').first();
+  await expect(firstOption).toContainText('A. 甲');
+  await expect(firstOption.locator('p')).toHaveCount(0);
   const longFormula = watch.locator('.katex-display').last();
   await expect(longFormula).toBeVisible();
   expect(await longFormula.evaluate(element => element.scrollWidth > element.clientWidth)).toBeTruthy();
@@ -155,6 +194,7 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
   expect(await watch.locator('main').innerText()).toMatch(/原始解析[\s\S]*AI 解析与追问[\s\S]*卡片正面/);
   await watch.locator('summary').filter({ hasText: 'AI 解析与追问' }).click();
   await expect(watch.getByText('按当前方法卡求解。')).toBeVisible();
+  await expect(watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' }).locator('h3').filter({ hasText: 'AI' })).toHaveCount(1);
   await expect(watch.locator('.watch-diagram svg')).toBeVisible();
   await expect(watch.locator('.watch-table table')).toBeVisible();
   await watch.screenshot({ path: testInfo.outputPath('watch-math.png'), fullPage: true });

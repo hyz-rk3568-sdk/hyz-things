@@ -185,6 +185,24 @@ fn markdown_with_card_source(source: &str, card_source: Option<&str>) -> String 
     result
 }
 
+fn inline_markdown(source: &str) -> String {
+    let rendered = markdown(source);
+    let Some(rest) = rendered.strip_prefix("<p>") else {
+        return rendered;
+    };
+    let Some(inner) = rest
+        .strip_suffix("</p>\n")
+        .or_else(|| rest.strip_suffix("</p>"))
+    else {
+        return rendered;
+    };
+    if inner.contains("<p>") {
+        rendered
+    } else {
+        inner.to_owned()
+    }
+}
+
 fn math_event(latex: &str, display: bool) -> Event<'static> {
     let class = if display {
         "watch-math watch-math-display"
@@ -369,9 +387,17 @@ fn normalize_inline_latex(line: &str) -> String {
 
 fn append_review<'a>(body: &mut String, messages: impl IntoIterator<Item = (&'a str, &'a str)>) {
     body.push_str("<details class=\"watch-fold\"><summary>AI 解析与追问</summary>");
+    let mut previous: Option<&'static str> = None;
     for (role, content) in messages {
-        let role = if role == "user" { "提问" } else { "AI" };
-        body.push_str(&format!("<h3>{role}</h3>{}", markdown(content)));
+        if content.trim().is_empty() {
+            continue;
+        }
+        let label = if role == "user" { "提问" } else { "AI" };
+        if previous != Some(label) {
+            body.push_str(&format!("<h3>{label}</h3>"));
+            previous = Some(label);
+        }
+        body.push_str(&markdown(content));
     }
     body.push_str("</details>");
 }
@@ -634,7 +660,7 @@ pub(super) async fn list(
             continue;
         }
         body.push_str(&format!(
-            r#"<a href="/watch/{module}/question/{}">{} · 第 {} 题</a>"#,
+            r#"<a href="/watch/{module}/question/{}?source={view}">{} · 第 {} 题</a>"#,
             item.question_id,
             escape(&item.paper_title),
             item.number
@@ -648,6 +674,7 @@ pub(super) async fn list(
 #[serde(deny_unknown_fields)]
 pub(super) struct QuestionNavigation {
     record: Option<String>,
+    source: Option<String>,
 }
 
 pub(super) async fn question(
@@ -680,7 +707,7 @@ pub(super) async fn question(
         )
             .into_response();
     };
-    let mut neighbors = None;
+    let mut neighbors: Option<(String, Option<String>, Option<String>)> = None;
     let back = if let Some(record) = navigation.record.as_deref() {
         if uuid::Uuid::parse_str(record).is_err() {
             return StatusCode::BAD_REQUEST.into_response();
@@ -704,11 +731,40 @@ pub(super) async fn question(
             return StatusCode::NOT_FOUND.into_response();
         };
         neighbors = Some((
-            record.to_owned(),
+            format!("record={record}"),
             position.checked_sub(1).map(|i| ids[i].to_string()),
             ids.get(position + 1).map(|id| id.to_string()),
         ));
         format!("/watch/{module}/record/{record}")
+    } else if let Some(source) = navigation.source.as_deref() {
+        let mode = match source {
+            "favorites" => crate::domain::question_bank::PracticeMode::Favorite,
+            "wrong" => crate::domain::question_bank::PracticeMode::Wrong,
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        let Ok(items) = bank
+            .practice_browse(mode, None, None, None, &Default::default())
+            .await
+        else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                page("读取失败", "题库暂不可用"),
+            )
+                .into_response();
+        };
+        let ids = items
+            .iter()
+            .map(|item| item.question_id.as_str())
+            .collect::<Vec<_>>();
+        let Some(position) = ids.iter().position(|value| *value == id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        neighbors = Some((
+            format!("source={source}"),
+            position.checked_sub(1).map(|i| ids[i].to_owned()),
+            ids.get(position + 1).map(|value| (*value).to_owned()),
+        ));
+        format!("/watch/{module}/{source}")
     } else {
         format!("/watch/{module}")
     };
@@ -750,12 +806,12 @@ pub(super) async fn question(
             Err(_) => body.push_str("<p>AI 解析暂不可用</p>"),
         }
     }
-    if let Some((record, previous, next)) = neighbors {
+    if let Some((context, previous, next)) = neighbors {
         body.push_str("<nav>");
         for (label, target) in [("‹ 上一题", previous), ("下一题 ›", next)] {
             if let Some(target) = target.filter(|id| uuid::Uuid::parse_str(id).is_ok()) {
                 body.push_str(&format!(
-                    r#"<a href="/watch/{module}/question/{target}?record={record}">{label}</a>"#
+                    r#"<a href="/watch/{module}/question/{target}?{context}">{label}</a>"#
                 ));
             }
         }
@@ -887,6 +943,16 @@ async fn ai_result(state: &AppState, module: &str, id: &str) -> Result<serde_jso
     }
 }
 
+fn ai_module(module: &str) -> Option<crate::domain::ai_practice::AiPracticeModule> {
+    use crate::domain::ai_practice::AiPracticeModule;
+    match module {
+        "logic" => Some(AiPracticeModule::LogicJudgment),
+        "quantitative" => Some(AiPracticeModule::QuantitativeRelations),
+        "data-analysis" => Some(AiPracticeModule::DataAnalysis),
+        _ => None,
+    }
+}
+
 async fn ai_list(
     state: &AppState,
     module: &str,
@@ -894,12 +960,8 @@ async fn ai_list(
     favorites: Option<Arc<crate::application::ai_practice::AiPracticeFavorites>>,
 ) -> Response {
     if view == "favorites" {
-        use crate::domain::ai_practice::AiPracticeModule;
-        let expected = match module {
-            "logic" => AiPracticeModule::LogicJudgment,
-            "quantitative" => AiPracticeModule::QuantitativeRelations,
-            "data-analysis" => AiPracticeModule::DataAnalysis,
-            _ => return StatusCode::NOT_FOUND.into_response(),
+        let Some(expected) = ai_module(module) else {
+            return StatusCode::NOT_FOUND.into_response();
         };
         let Some(service) = favorites else {
             return (
@@ -942,7 +1004,7 @@ async fn ai_list(
                 .and_then(|v| v.as_str())
                 .unwrap_or("题目");
             body.push_str(&format!(
-                r#"<a href="/watch/{module}/item/{}/{}">{}</a>"#,
+                r#"<a href="/watch/{module}/item/{}/{}?source=favorites">{}</a>"#,
                 item.session_id,
                 item.question,
                 escape(title)
@@ -1031,15 +1093,26 @@ async fn ai_record(state: &AppState, module: &str, id: &str) -> Response {
     page("练习记录", &body).into_response()
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AiItemNavigation {
+    source: Option<String>,
+}
+
 pub(super) async fn ai_item(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((module, id, index)): Path<(String, String, usize)>,
+    axum::extract::Query(navigation): axum::extract::Query<AiItemNavigation>,
     agent: Option<axum::Extension<Arc<crate::application::ai_practice::AiPracticeAgent>>>,
+    favorites: Option<axum::Extension<Arc<crate::application::ai_practice::AiPracticeFavorites>>>,
 ) -> Response {
     if let Err(response) = authorize_watch_read(&state, &headers).await {
         return response;
     }
+    let Some(module_kind) = ai_module(&module) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let Ok(result) = ai_result(&state, &module, &id).await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1054,10 +1127,12 @@ pub(super) async fn ai_item(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut body = format!(
-        r#"<a href="/watch/{module}/record/{id}">‹ 返回</a><h1>第 {} 题</h1>"#,
-        index + 1
-    );
+    let back = if navigation.source.as_deref() == Some("favorites") {
+        format!("/watch/{module}/favorites")
+    } else {
+        format!("/watch/{module}/record/{id}")
+    };
+    let mut body = format!(r#"<a href="{back}">‹ 返回</a><h1>第 {} 题</h1>"#, index + 1);
     if let Some(materials) = result.get("materials").and_then(|value| value.as_array()) {
         let group = if module == "data-analysis" {
             index / crate::domain::data_analysis::QUIZ_PER_GROUP
@@ -1077,15 +1152,17 @@ pub(super) async fn ai_item(
         body.push_str(&markdown(text));
     }
     if let Some(options) = question.get("options").and_then(|v| v.as_array()) {
+        body.push_str(r#"<div class="watch-options">"#);
         for (n, option) in options.iter().enumerate() {
             if let Some(text) = option.as_str() {
                 body.push_str(&format!(
-                    "<div>{}. {}</div>",
+                    r#"<div class="watch-option">{}. {}</div>"#,
                     char::from(b'A' + u8::try_from(n.min(25)).unwrap_or(0)),
-                    markdown(text)
+                    inline_markdown(text)
                 ));
             }
         }
+        body.push_str("</div>");
     }
     if let Some(answer) = question
         .get("correct_index")
@@ -1109,13 +1186,7 @@ pub(super) async fn ai_item(
         ));
     }
     if let Some(axum::Extension(agent)) = agent {
-        use crate::domain::ai_practice::{AiPracticeModule, AiPracticeQuestionId};
-        let module_kind = match module.as_str() {
-            "logic" => AiPracticeModule::LogicJudgment,
-            "quantitative" => AiPracticeModule::QuantitativeRelations,
-            "data-analysis" => AiPracticeModule::DataAnalysis,
-            _ => return StatusCode::NOT_FOUND.into_response(),
-        };
+        use crate::domain::ai_practice::AiPracticeQuestionId;
         let question_id = AiPracticeQuestionId {
             module: module_kind,
             session_id: id.clone(),
@@ -1172,17 +1243,48 @@ pub(super) async fn ai_item(
         .and_then(|value| value.as_array())
         .map_or(0, Vec::len);
     body.push_str("<nav>");
-    if index > 0 {
-        body.push_str(&format!(
-            r#"<a href="/watch/{module}/item/{id}/{}">‹ 上一题</a>"#,
-            index - 1
-        ));
-    }
-    if index + 1 < total {
-        body.push_str(&format!(
-            r#"<a href="/watch/{module}/item/{id}/{}">下一题 ›</a>"#,
-            index + 1
-        ));
+    if navigation.source.as_deref() == Some("favorites") {
+        if let Some(axum::Extension(service)) = favorites {
+            if let Ok(items) = service.list().await {
+                let entries = items
+                    .into_iter()
+                    .filter(|item| item.module == module_kind && item.is_valid())
+                    .map(|item| (item.session_id, item.question))
+                    .collect::<Vec<_>>();
+                if let Some(position) = entries
+                    .iter()
+                    .position(|(session, question)| session == &id && *question == index)
+                {
+                    for (label, target) in [
+                        ("‹ 上一题", position.checked_sub(1)),
+                        (
+                            "下一题 ›",
+                            (position + 1 < entries.len()).then_some(position + 1),
+                        ),
+                    ] {
+                        if let Some(at) = target {
+                            let (session, question) = &entries[at];
+                            body.push_str(&format!(
+                                r#"<a href="/watch/{module}/item/{session}/{question}?source=favorites">{label}</a>"#
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if index > 0 {
+            body.push_str(&format!(
+                r#"<a href="/watch/{module}/item/{id}/{}">‹ 上一题</a>"#,
+                index - 1
+            ));
+        }
+        if index + 1 < total {
+            body.push_str(&format!(
+                r#"<a href="/watch/{module}/item/{id}/{}">下一题 ›</a>"#,
+                index + 1
+            ));
+        }
     }
     body.push_str("</nav>");
     math_page("题目详情", &body).into_response()
@@ -1266,7 +1368,7 @@ pub(super) async fn login(
 
 #[cfg(test)]
 mod tests {
-    use super::markdown;
+    use super::{append_review, inline_markdown, markdown};
 
     #[test]
     fn markdown_escapes_raw_html_and_unsafe_destinations() {
@@ -1283,6 +1385,35 @@ mod tests {
         let image = format!("{}.png", "a".repeat(64));
         let rendered = markdown(&format!("![图](../../assets/{image})"));
         assert!(rendered.contains(&format!("/api/v1/question-bank/assets/{image}")));
+    }
+
+    #[test]
+    fn inline_markdown_drops_the_outer_paragraph_but_keeps_inline_content() {
+        assert_eq!(inline_markdown("甲"), "甲");
+        let math = inline_markdown("$x^2$");
+        assert!(math.contains("<math"), "{math}");
+        assert!(!math.starts_with("<p>"), "{math}");
+        assert!(inline_markdown("第一段\n\n第二段").contains("<p>"));
+    }
+
+    #[test]
+    fn append_review_skips_empty_messages_and_repeats_role_headers_only_on_change() {
+        let mut body = String::new();
+        append_review(
+            &mut body,
+            [
+                ("user", "请解答"),
+                ("assistant", ""),
+                ("assistant", "**选 D**。"),
+                ("assistant", "解析正文。"),
+                ("user", "为什么？"),
+            ],
+        );
+        assert_eq!(body.matches("<h3>AI</h3>").count(), 1, "{body}");
+        assert_eq!(body.matches("<h3>提问</h3>").count(), 2, "{body}");
+        assert!(!body.contains("<h3>AI</h3><h3>AI</h3>"), "{body}");
+        assert!(body.contains("<strong>选 D</strong>"), "{body}");
+        assert!(body.contains("解析正文"), "{body}");
     }
 
     #[test]
