@@ -655,7 +655,7 @@ fn append_ai_conversation(
     };
     let events = format!("/watch/{route_module}/item/{id}/{index}/events");
     body.push_str(&format!(
-        r#"<details class="watch-fold watch-ai"><summary>AI 解析与追问</summary><div class="watch-ai-transcript" id="watch-ai-transcript">{rendered}</div><form class="watch-ai-composer" id="watch-ai-composer" data-events="{}" data-module="{}" data-session="{}" data-index="{index}" data-csrf="{}"><label for="watch-ai-message">{label}</label><textarea id="watch-ai-message" name="message" rows="2" enterkeyhint="send" placeholder="{placeholder}"></textarea><div class="watch-ai-actions"><button type="submit">发送</button><button type="button" id="watch-ai-stop" hidden>停止</button></div><p class="watch-ai-status" id="watch-ai-status" role="status"></p></form><noscript><p class="watch-note">发送 AI 提问需要 JavaScript。</p></noscript></details><script src="/watch/ai.js" defer></script>"#,
+        r#"<details class="watch-fold watch-ai"><summary>AI 解析与追问</summary><div class="watch-ai-transcript" id="watch-ai-transcript">{rendered}</div><form class="watch-ai-composer" id="watch-ai-composer" data-events="{}" data-module="{}" data-session="{}" data-index="{index}" data-csrf="{}"><label for="watch-ai-message">{label}</label><textarea id="watch-ai-message" name="message" rows="2" enterkeyhint="send" placeholder="{placeholder}"></textarea><div class="watch-ai-actions"><button type="submit" id="watch-ai-send">发送</button><button type="button" id="watch-ai-stop" hidden>停止</button></div><p class="watch-ai-status" id="watch-ai-status" role="status"></p></form><noscript><p class="watch-note">发送 AI 提问需要 JavaScript。</p></noscript></details><script src="/watch/ai.js" defer></script>"#,
         escape(&events),
         escape(wire_module),
         escape(id),
@@ -856,9 +856,12 @@ fn append_question_ai(
     let events = format!("/watch/{route_module}/question/{question_id}/ai/events");
     let state_url = format!("/watch/{route_module}/question/{question_id}/ai/state");
     let stop = format!("{endpoint}/stop");
-    let delete_hidden = if started { "" } else { " hidden" };
+    let running = snapshot.status == "running";
+    let send_hidden = if running { " hidden" } else { "" };
+    let stop_hidden = if running { "" } else { " hidden" };
+    let delete_hidden = if running || !started { " hidden" } else { "" };
     body.push_str(&format!(
-        r#"<details class="watch-fold watch-ai watch-question-ai"><summary>AI 解析与追问</summary><div class="watch-ai-transcript" id="watch-ai-transcript">{rendered}</div><form class="watch-ai-composer" id="watch-ai-composer" data-events="{}" data-state="{}" data-endpoint="{}" data-stop="{}" data-csrf="{}" data-started="{started}"><label for="watch-ai-message">{label}</label><textarea id="watch-ai-message" name="message" rows="2" enterkeyhint="send" placeholder="{placeholder}"></textarea><div class="watch-ai-actions"><button type="submit" id="watch-ai-send">{action}</button><button type="button" id="watch-ai-stop" hidden>停止</button><button type="button" id="watch-ai-delete"{delete_hidden}>删除</button></div><p class="watch-ai-status" id="watch-ai-status" role="status"></p></form><noscript><p class="watch-note">生成 AI 解析需要 JavaScript。</p></noscript></details><script src="/watch/question-ai.js" defer></script>"#,
+        r#"<details class="watch-fold watch-ai watch-question-ai"><summary>AI 解析与追问</summary><div class="watch-ai-transcript" id="watch-ai-transcript">{rendered}</div><form class="watch-ai-composer" id="watch-ai-composer" data-events="{}" data-state="{}" data-endpoint="{}" data-stop="{}" data-csrf="{}" data-started="{started}"><label for="watch-ai-message">{label}</label><textarea id="watch-ai-message" name="message" rows="2" enterkeyhint="send" placeholder="{placeholder}"></textarea><div class="watch-ai-actions"><button type="submit" id="watch-ai-send"{send_hidden}>{action}</button><button type="button" id="watch-ai-stop"{stop_hidden}>停止</button><button type="button" id="watch-ai-delete"{delete_hidden}>删除</button></div><p class="watch-ai-status" id="watch-ai-status" role="status"></p></form><noscript><p class="watch-note">生成 AI 解析需要 JavaScript。</p></noscript></details><script src="/watch/question-ai.js" defer></script>"#,
         escape(&events),
         escape(&state_url),
         escape(&endpoint),
@@ -2496,6 +2499,36 @@ mod tests {
             "{html}"
         );
         assert_eq!(html.matches("watch-tool-item").count(), 2, "{html}");
+    }
+
+    #[test]
+    fn question_ai_shows_only_stop_while_generating() {
+        use crate::domain::question_bank::{AiReviewMessage, AiReviewState};
+        let review = AiReviewState {
+            question_id: "q".into(),
+            status: "running".into(),
+            error: None,
+            messages: vec![AiReviewMessage {
+                id: 1,
+                role: "user".into(),
+                content: "请解答".into(),
+                created_at: 0,
+            }],
+        };
+        let mut body = String::new();
+        append_question_ai(&mut body, "module", "q", "csrf", Some(&review), true);
+        assert!(
+            body.contains(r#"<button type="submit" id="watch-ai-send" hidden>发送追问</button>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<button type="button" id="watch-ai-stop">停止</button>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<button type="button" id="watch-ai-delete" hidden>删除</button>"#),
+            "{body}"
+        );
     }
 
     #[test]

@@ -36,8 +36,8 @@
   function setBusy(next) {
     busy = next;
     stopButton.hidden = !busy;
-    sendButton.disabled = busy;
-    deleteButton.disabled = busy;
+    sendButton.hidden = busy;
+    deleteButton.hidden = busy || !started;
   }
 
   function requestKey() {
@@ -59,11 +59,9 @@
     if (value.has_messages) {
       started = true;
       sendButton.textContent = '发送追问';
-      deleteButton.hidden = false;
     } else if (value.status !== 'running') {
       started = false;
       sendButton.textContent = '生成 AI 解析';
-      deleteButton.hidden = true;
     }
     setBusy(value.status === 'running');
     if (value.error) {

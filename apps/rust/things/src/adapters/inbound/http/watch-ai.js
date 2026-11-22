@@ -3,7 +3,8 @@
   var transcript = document.getElementById('watch-ai-transcript');
   var statusLine = document.getElementById('watch-ai-status');
   var stopButton = document.getElementById('watch-ai-stop');
-  if (!form || !transcript || !statusLine || !stopButton) return;
+  var sendButton = document.getElementById('watch-ai-send');
+  if (!form || !transcript || !statusLine || !stopButton || !sendButton) return;
 
   var input = form.elements.message;
 
@@ -30,6 +31,7 @@
   function setBusy(next) {
     busy = next;
     stopButton.hidden = !busy;
+    sendButton.hidden = busy;
   }
 
   function requestKey() {

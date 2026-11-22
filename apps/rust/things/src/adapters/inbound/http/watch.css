@@ -180,7 +180,13 @@ pre { max-width: 100%; overflow: auto; }
   padding-top: .45rem;
   border-top: 1px dashed #cfc9e6;
 }
-.watch-ai-composer > label { display: block; font-size: .8rem; font-weight: 600; margin-bottom: .2rem; }
+.watch-ai-composer > label {
+  display: block;
+  font-size: .85rem;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-bottom: .2rem;
+}
 .watch-ai-composer textarea {
   display: block;
   width: 100%;
@@ -191,18 +197,23 @@ pre { max-width: 100%; overflow: auto; }
   background: #fff;
   color: inherit;
   font: inherit;
+  font-size: .85rem;
+  line-height: 1.35;
   resize: vertical;
 }
 .watch-ai-actions { display: flex; gap: .4rem; margin-top: .3rem; }
 .watch-ai-actions button {
   flex: 1;
+  box-sizing: border-box;
   padding: .35rem .4rem;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: .35rem;
   background: #5941a9;
   color: #fff;
   font: inherit;
+  font-size: .85rem;
   font-weight: 600;
+  line-height: 1.35;
 }
 .watch-ai-actions button[hidden] { display: none; }
 .watch-ai-actions #watch-ai-stop { background: #8c4a4a; }
@@ -212,7 +223,7 @@ pre { max-width: 100%; overflow: auto; }
   border: 1px solid #b34141;
 }
 .watch-ai-actions #watch-ai-delete:disabled { opacity: .5; }
-.watch-ai-status { min-height: 1em; margin: .25rem 0 0; font-size: .75rem; color: #666; }
+.watch-ai-status { min-height: 1em; margin: .25rem 0 0; font-size: .8rem; color: #666; }
 @media (prefers-color-scheme: dark) {
   :root { background: #282a36; color: #f8f8f2; }
   nav a, .watch-fold, .watch-table th, .watch-table td { border-color: #555; }

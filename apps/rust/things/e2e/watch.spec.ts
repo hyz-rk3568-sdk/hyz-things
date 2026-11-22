@@ -285,6 +285,7 @@ test('watch streams AI practice replies over SSE and can stop', async ({ page, b
   await watch.getByRole('button', { name: '发送' }).click();
   await expect(watch.getByText('已开始解题。')).toBeVisible({ timeout: 15000 });
   await expect(watch.locator('#watch-ai-stop')).toBeVisible();
+  await expect(watch.getByRole('button', { name: '发送', exact: true })).toBeHidden();
   await watch.locator('#watch-ai-stop').click();
   await expect(watch.locator('#watch-ai-stop')).toBeHidden({ timeout: 15000 });
 
