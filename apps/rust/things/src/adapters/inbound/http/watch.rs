@@ -1,9 +1,15 @@
 use super::*;
+use crate::domain::ai_practice::{AiPracticeAgentState, AiPracticeModule, AiPracticeQuestionId};
 use axum::{
     extract::Form,
     response::{Html, Redirect},
 };
 use pulldown_cmark::{html::push_html, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
+use std::{
+    convert::Infallible,
+    time::{Duration, Instant},
+};
+use tokio::sync::broadcast::Receiver as BroadcastReceiver;
 
 const STYLE: &str = include_str!("watch.css");
 
@@ -403,6 +409,109 @@ fn append_review<'a>(body: &mut String, messages: impl IntoIterator<Item = (&'a 
     body.push_str("</details>");
 }
 
+fn push_ai_role(html: &mut String, label: &'static str, previous: &mut Option<&'static str>) {
+    if *previous == Some(label) {
+        return;
+    }
+    html.push_str(&format!(r#"<div class="watch-ai-role">{label}</div>"#));
+    *previous = Some(label);
+}
+
+/// Render an AI practice transcript for the watch. Tool executions keep their
+/// place between messages so a streaming turn shows what the agent is doing.
+fn render_ai_state(state: &AiPracticeAgentState) -> String {
+    let mut html = String::new();
+    let mut previous: Option<&'static str> = None;
+    for message in &state.messages {
+        if let Some(tool) = message.tool.as_ref() {
+            let open = if tool.status == "running" {
+                " open"
+            } else {
+                ""
+            };
+            let detail = if tool.detail.trim().is_empty() {
+                String::new()
+            } else {
+                markdown(&tool.detail)
+            };
+            html.push_str(&format!(
+                r#"<details class="watch-tool"{open}><summary>工具 · {} · {}</summary>{detail}</details>"#,
+                escape(&tool.name),
+                escape(&tool.status),
+            ));
+        }
+        if message.content.trim().is_empty() {
+            continue;
+        }
+        let label = if message.role == "user" {
+            "提问"
+        } else {
+            "AI"
+        };
+        push_ai_role(&mut html, label, &mut previous);
+        html.push_str(&markdown(&message.content));
+    }
+    if !state.partial.trim().is_empty() {
+        push_ai_role(&mut html, "AI", &mut previous);
+        html.push_str(&format!(
+            r#"<div class="watch-ai-partial">{}<span class="watch-ai-cursor"></span></div>"#,
+            markdown(&state.partial)
+        ));
+    } else if state.status == "running" {
+        push_ai_role(&mut html, "AI", &mut previous);
+        html.push_str(r#"<p class="watch-ai-thinking">正在思考…</p>"#);
+    }
+    if let Some(error) = state
+        .error
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        html.push_str(&format!(
+            r#"<p class="watch-ai-error">出错：{}</p>"#,
+            escape(error)
+        ));
+    }
+    html
+}
+
+fn ai_module_key(module: AiPracticeModule) -> &'static str {
+    match module {
+        AiPracticeModule::DataAnalysis => "data_analysis",
+        AiPracticeModule::LogicJudgment => "logic_judgment",
+        AiPracticeModule::QuantitativeRelations => "quantitative_relations",
+    }
+}
+
+fn append_ai_conversation(
+    body: &mut String,
+    route_module: &str,
+    wire_module: &str,
+    id: &str,
+    index: usize,
+    csrf: &str,
+    state: Option<&AiPracticeAgentState>,
+) {
+    let Some(state) = state else {
+        return;
+    };
+    if state.messages.is_empty()
+        && state.partial.trim().is_empty()
+        && state.status != "running"
+        && state.error.is_none()
+    {
+        return;
+    }
+    let rendered = render_ai_state(state);
+    let events = format!("/watch/{route_module}/item/{id}/{index}/events");
+    body.push_str(&format!(
+        r#"<details class="watch-fold watch-ai"><summary>AI 解析与追问</summary><div class="watch-ai-transcript" id="watch-ai-transcript">{rendered}</div><form class="watch-ai-composer" id="watch-ai-composer" data-events="{}" data-module="{}" data-session="{}" data-index="{index}" data-csrf="{}"><label for="watch-ai-message">继续追问</label><textarea id="watch-ai-message" name="message" rows="2" placeholder="例如：这一步为什么？"></textarea><div class="watch-ai-actions"><button type="submit">发送</button><button type="button" id="watch-ai-stop" hidden>停止</button></div><p class="watch-ai-status" id="watch-ai-status" role="status"></p></form><noscript><p class="watch-note">发送追问需要 JavaScript。</p></noscript></details><script src="/watch/ai.js" defer></script>"#,
+        escape(&events),
+        escape(wire_module),
+        escape(id),
+        escape(csrf),
+    ));
+}
+
 async fn append_related_card(
     body: &mut String,
     flashcards: &crate::application::flashcards::FlashcardApplication,
@@ -535,6 +644,16 @@ pub(super) async fn math_script() -> impl IntoResponse {
             (header::CACHE_CONTROL, DEFAULT_ASSET_CACHE_CONTROL),
         ],
         include_str!("watch-math.js"),
+    )
+}
+
+pub(super) async fn ai_script() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, DEFAULT_ASSET_CACHE_CONTROL),
+        ],
+        include_str!("watch-ai.js"),
     )
 }
 
@@ -1216,25 +1335,21 @@ pub(super) async fn ai_item(
         ));
     }
     if let Some(axum::Extension(agent)) = agent {
-        use crate::domain::ai_practice::AiPracticeQuestionId;
         let question_id = AiPracticeQuestionId {
             module: module_kind,
             session_id: id.clone(),
             question: index,
         };
-        match agent.state(&question_id).await {
-            Ok(review) if !review.messages.is_empty() => {
-                append_review(
-                    &mut body,
-                    review
-                        .messages
-                        .iter()
-                        .map(|message| (message.role.as_str(), message.content.as_str())),
-                );
-            }
-            Ok(_) => {}
-            Err(_) => body.push_str("<p>AI 解析暂不可用</p>"),
-        }
+        let agent_state = agent.state(&question_id).await.ok();
+        append_ai_conversation(
+            &mut body,
+            &module,
+            ai_module_key(module_kind),
+            &id,
+            index,
+            &state.csrf_token,
+            agent_state.as_ref(),
+        );
     }
     for (key, title) in [("front", "卡片正面"), ("back", "卡片背面")] {
         if let Some(text) = question
@@ -1320,6 +1435,135 @@ pub(super) async fn ai_item(
     math_page("题目详情", &body).into_response()
 }
 
+#[derive(Serialize)]
+struct WatchAiEvent {
+    html: String,
+    status: String,
+    error: Option<String>,
+}
+
+impl From<&AiPracticeAgentState> for WatchAiEvent {
+    fn from(state: &AiPracticeAgentState) -> Self {
+        Self {
+            html: render_ai_state(state),
+            status: state.status.clone(),
+            error: state.error.clone(),
+        }
+    }
+}
+
+struct WatchAiConnection {
+    state: AppState,
+    headers: HeaderMap,
+    service: Arc<crate::application::ai_practice::AiPracticeAgent>,
+    id: AiPracticeQuestionId,
+    receiver: BroadcastReceiver<AiPracticeQuestionId>,
+    snapshot: Option<AiPracticeAgentState>,
+    last_emit: Instant,
+    next_authorization: tokio::time::Instant,
+}
+
+pub(super) async fn ai_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((module, id, index)): Path<(String, String, usize)>,
+    agent: Option<axum::Extension<Arc<crate::application::ai_practice::AiPracticeAgent>>>,
+) -> Response {
+    if let Err(response) = authorize_watch_read(&state, &headers).await {
+        return response;
+    }
+    let Some(module_kind) = ai_module(&module) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(axum::Extension(service)) = agent else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let question_id = AiPracticeQuestionId {
+        module: module_kind,
+        session_id: id,
+        question: index,
+    };
+    if !question_id.is_valid() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let snapshot = match service.state(&question_id).await {
+        Ok(value) => value,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let receiver = service.subscribe();
+    let connection = WatchAiConnection {
+        state,
+        headers,
+        service,
+        id: question_id,
+        receiver,
+        snapshot: Some(snapshot),
+        last_emit: Instant::now() - Duration::from_millis(200),
+        next_authorization: tokio::time::Instant::now() + Duration::from_secs(2),
+    };
+    let stream = futures_util::stream::unfold(connection, |mut connection| async move {
+        loop {
+            if let Some(snapshot) = connection.snapshot.take() {
+                let data = serde_json::to_string(&WatchAiEvent::from(&snapshot)).ok()?;
+                return Some((
+                    Ok::<_, Infallible>(axum::response::sse::Event::default().data(data)),
+                    connection,
+                ));
+            }
+            let received = tokio::select! {
+                value = connection.receiver.recv() => Some(value),
+                _ = tokio::time::sleep_until(connection.next_authorization) => {
+                    if authorize_watch_read(&connection.state, &connection.headers)
+                        .await
+                        .is_err()
+                    {
+                        return None;
+                    }
+                    connection.next_authorization =
+                        tokio::time::Instant::now() + Duration::from_secs(2);
+                    continue;
+                }
+            };
+            match received {
+                Some(Ok(changed)) if changed != connection.id => continue,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+                Some(Ok(_)) | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let mut snapshot = connection.service.state(&connection.id).await.ok()?;
+                    if snapshot.status == "running" {
+                        let window = Duration::from_millis(100);
+                        let elapsed = connection.last_emit.elapsed();
+                        if elapsed < window {
+                            tokio::time::sleep(window - elapsed).await;
+                            snapshot = connection.service.state(&connection.id).await.ok()?;
+                        }
+                    }
+                    connection.last_emit = Instant::now();
+                    let data = serde_json::to_string(&WatchAiEvent::from(&snapshot)).ok()?;
+                    return Some((
+                        Ok::<_, Infallible>(axum::response::sse::Event::default().data(data)),
+                        connection,
+                    ));
+                }
+                None => return None,
+            }
+        }
+    });
+    let mut response = axum::response::sse::Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoginForm {
@@ -1398,7 +1642,7 @@ pub(super) async fn login(
 
 #[cfg(test)]
 mod tests {
-    use super::{append_review, inline_markdown, markdown, study_image};
+    use super::{append_review, inline_markdown, markdown, render_ai_state, study_image};
 
     #[test]
     fn markdown_escapes_raw_html_and_unsafe_destinations() {
@@ -1511,5 +1755,58 @@ mod tests {
         );
         assert!(rendered.contains("watch-align-right"), "{rendered}");
         assert!(!rendered.contains("style="), "{rendered}");
+    }
+
+    #[test]
+    fn ai_state_renders_tool_rows_and_one_role_header_per_turn() {
+        use crate::domain::ai_practice::{AiPracticeAgentState, AiPracticeMessage, AiPracticeTool};
+        let state = AiPracticeAgentState {
+            status: "running".into(),
+            messages: vec![
+                AiPracticeMessage {
+                    role: "user".into(),
+                    content: "请解答".into(),
+                    tool: None,
+                },
+                AiPracticeMessage {
+                    role: "assistant".into(),
+                    content: String::new(),
+                    tool: Some(AiPracticeTool {
+                        name: "command".into(),
+                        status: "completed".into(),
+                        detail: "rg 卡片".into(),
+                    }),
+                },
+                AiPracticeMessage {
+                    role: "assistant".into(),
+                    content: "**答案 D**".into(),
+                    tool: None,
+                },
+            ],
+            partial: "继续推导".into(),
+            error: None,
+        };
+        let html = render_ai_state(&state);
+        assert_eq!(html.matches("watch-ai-role").count(), 2, "{html}");
+        assert!(html.contains("watch-tool"), "{html}");
+        assert!(html.contains("command"), "{html}");
+        assert!(html.contains("<strong>答案 D</strong>"), "{html}");
+        assert!(html.contains("watch-ai-partial"), "{html}");
+        assert!(!html.contains("watch-ai-thinking"), "{html}");
+    }
+
+    #[test]
+    fn ai_state_shows_thinking_and_escapes_errors() {
+        use crate::domain::ai_practice::AiPracticeAgentState;
+        let state = AiPracticeAgentState {
+            status: "running".into(),
+            messages: Vec::new(),
+            partial: String::new(),
+            error: Some("<script>alert(1)</script>".into()),
+        };
+        let html = render_ai_state(&state);
+        assert!(html.contains("正在思考…"), "{html}");
+        assert!(html.contains("watch-ai-error"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
     }
 }

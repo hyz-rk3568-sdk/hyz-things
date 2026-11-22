@@ -746,12 +746,17 @@ fn app_with_assets(
         .route("/watch/katex.css", get(watch::katex_style))
         .route("/watch/katex.js", get(watch::katex_script))
         .route("/watch/math.js", get(watch::math_script))
+        .route("/watch/ai.js", get(watch::ai_script))
         .route("/watch/fonts/{font}", get(watch::font))
         .route("/watch/{module}", get(watch::module))
         .route("/watch/{module}/{view}", get(watch::list))
         .route("/watch/{module}/question/{id}", get(watch::question))
         .route("/watch/{module}/record/{id}", get(watch::record))
         .route("/watch/{module}/item/{id}/{index}", get(watch::ai_item))
+        .route(
+            "/watch/{module}/item/{id}/{index}/events",
+            get(watch::ai_events),
+        )
         .route("/watch/login", on(MethodFilter::POST, watch::login))
         .route(
             "/api/v1/question-bank/data-version",

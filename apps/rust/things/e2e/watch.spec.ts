@@ -234,6 +234,47 @@ test('watch hides AI review when a favorite has none', async ({ page, browser, r
   expect((await request.delete(`${harnessOrigin}/ai-practice-fixtures`)).ok()).toBeTruthy();
 });
 
+test('watch streams AI practice replies over SSE and can stop', async ({ page, browser, request }, testInfo) => {
+  test.setTimeout(90_000);
+  await resetHarness(request);
+  const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as { sessions: string[] };
+  await loginAsAdmin(page);
+  const { csrf_token } = await (await page.request.get('/api/v1/panel')).json() as { csrf_token: string };
+  const headers = { Origin: webOrigin, 'X-HYZ-CSRF': csrf_token };
+  const id = { module: 'quantitative_relations', session_id: seed.sessions[2], question: 0 };
+  expect((await page.request.post('/api/v1/study/ai-practice/favorites', { headers, data: { id, favorite: true } })).ok()).toBeTruthy();
+  expect((await page.request.post('/api/v1/study/ai-practice/agent/messages', { headers, data: { id, message: '请解释' } })).ok()).toBeTruthy();
+  const query = new URLSearchParams({ module: id.module, session_id: id.session_id, question: '0' });
+  await expect.poll(async () => (await (await page.request.get(`/api/v1/study/ai-practice/agent?${query}`)).json()).status).toBe('complete');
+
+  const context = await browser.newContext({ baseURL: webOrigin, viewport: { width: 200, height: 250 } });
+  await context.addCookies(await page.context().cookies());
+  const watch = await context.newPage();
+  const errors: string[] = [];
+  watch.on('pageerror', error => errors.push(error.message));
+  await watch.goto('/watch/quantitative/favorites');
+  await watch.getByRole('link', { name: 'quantitative模拟题', exact: true }).first().click();
+  await watch.locator('summary').filter({ hasText: 'AI 解析与追问' }).click();
+  await expect(watch.getByText('按当前方法卡求解。')).toBeVisible();
+  await expect(watch.locator('.watch-tool summary').first()).toContainText('command');
+
+  await watch.locator('#watch-ai-message').fill('阻塞模式');
+  await watch.getByRole('button', { name: '发送' }).click();
+  await expect(watch.getByText('已开始解题。')).toBeVisible({ timeout: 15000 });
+  await expect(watch.locator('#watch-ai-stop')).toBeVisible();
+  await watch.locator('#watch-ai-stop').click();
+  await expect(watch.locator('#watch-ai-stop')).toBeHidden({ timeout: 15000 });
+
+  await watch.locator('#watch-ai-message').fill('继续');
+  await watch.getByRole('button', { name: '发送' }).click();
+  await expect.poll(() => watch.locator('.watch-tool').count()).toBeGreaterThan(1);
+  await expect(watch.locator('#watch-ai-stop')).toBeHidden({ timeout: 15000 });
+  expect(errors).toEqual([]);
+  await watch.screenshot({ path: testInfo.outputPath('watch-ai-sse.png'), fullPage: true });
+  await context.close();
+  expect((await request.delete(`${harnessOrigin}/ai-practice-fixtures`)).ok()).toBeTruthy();
+});
+
 test('watch renders math with KaTeX and keeps layered sections distinct', async ({ page, browser, request }, testInfo) => {
   await resetHarness(request);
   const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as { sessions: string[] };
@@ -279,7 +320,7 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
   for (const { width, parentWidth } of foldWidths) {
     expect(width).toBeGreaterThan(parentWidth - 25);
   }
-  await expect(watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' }).locator('h3').filter({ hasText: 'AI' })).toHaveCount(1);
+  await expect(watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' }).locator('.watch-ai-role').filter({ hasText: 'AI' })).toHaveCount(1);
   await expect(watch.locator('.watch-diagram svg').first()).toBeVisible();
   const diagramInnerWidth = await watch.locator('.watch-diagram').first().evaluate(element => {
     const style = getComputedStyle(element);
