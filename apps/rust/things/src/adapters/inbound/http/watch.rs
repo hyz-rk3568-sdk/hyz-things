@@ -474,6 +474,98 @@ fn render_ai_state(state: &AiPracticeAgentState) -> String {
     html
 }
 
+fn option_parts(markdown: &str) -> (String, Vec<(String, String)>) {
+    let mut preamble = String::new();
+    let mut options: Vec<(String, String)> = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .unwrap_or(trimmed);
+        let parsed = candidate
+            .split_once(['.', '．', '、', ' '])
+            .and_then(|(label, rest)| {
+                (label.len() == 1
+                    && label.bytes().all(|byte| byte.is_ascii_uppercase())
+                    && !rest.trim().is_empty())
+                .then(|| (label.to_owned(), rest.trim().to_owned()))
+            });
+        match parsed {
+            Some((label, text)) => options.push((label, text)),
+            None => {
+                if let Some((_, text)) = options.last_mut() {
+                    text.push('\n');
+                    text.push_str(trimmed);
+                } else {
+                    if !preamble.is_empty() {
+                        preamble.push('\n');
+                    }
+                    preamble.push_str(trimmed);
+                }
+            }
+        }
+    }
+    (preamble, options)
+}
+
+fn render_question_options(
+    options_markdown: &str,
+    correct: &[String],
+    chosen: &[String],
+) -> Option<String> {
+    let (preamble, options) = option_parts(options_markdown);
+    if options.len() < 2 {
+        return None;
+    }
+    let mut html = String::new();
+    if !preamble.trim().is_empty() {
+        html.push_str(&inline_markdown(preamble.trim()));
+    }
+    html.push_str(r#"<ul class="watch-options">"#);
+    for (label, text) in options {
+        let is_correct = correct.iter().any(|choice| choice == &label);
+        let is_wrong = !is_correct && chosen.iter().any(|choice| choice == &label);
+        let class = if is_correct {
+            " watch-option-correct"
+        } else if is_wrong {
+            " watch-option-wrong"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            r#"<li class="watch-option{class}"><span class="watch-option-label">{label}</span>{}</li>"#,
+            inline_markdown(&text)
+        ));
+    }
+    html.push_str("</ul>");
+    Some(html)
+}
+
+fn render_ai_options(options: &[serde_json::Value], correct: Option<u8>) -> String {
+    let mut html = String::from(r#"<ul class="watch-options">"#);
+    for (index, option) in options.iter().enumerate() {
+        let Some(text) = option.as_str() else {
+            continue;
+        };
+        let letter = char::from(b'A' + u8::try_from(index.min(25)).unwrap_or(0));
+        let class = if correct == Some(index as u8) {
+            " watch-option-correct"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            r#"<li class="watch-option{class}"><span class="watch-option-label">{letter}</span>{}</li>"#,
+            inline_markdown(text)
+        ));
+    }
+    html.push_str("</ul>");
+    html
+}
+
 fn ai_module_key(module: AiPracticeModule) -> &'static str {
     match module {
         AiPracticeModule::DataAnalysis => "data_analysis",
@@ -853,6 +945,7 @@ pub(super) async fn question(
             .into_response();
     };
     let mut neighbors: Option<(String, Option<String>, Option<String>)> = None;
+    let mut chosen_answer = Vec::new();
     let back = if let Some(record) = navigation.record.as_deref() {
         if uuid::Uuid::parse_str(record).is_err() {
             return StatusCode::BAD_REQUEST.into_response();
@@ -875,6 +968,7 @@ pub(super) async fn question(
         let Some(position) = ids.iter().position(|value| value.as_str() == id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        chosen_answer = workspace.questions[position].item.answer.clone();
         neighbors = Some((
             format!("record={record}"),
             position.checked_sub(1).map(|i| ids[i].to_string()),
@@ -922,6 +1016,12 @@ pub(super) async fn question(
         body.push_str("<h2>材料</h2>");
         body.push_str(&markdown(&material.markdown));
     }
+    let options = render_question_options(
+        &detail.question.options_markdown,
+        &detail.correct_answer,
+        &chosen_answer,
+    )
+    .unwrap_or_else(|| markdown(&detail.question.options_markdown));
     let answer = if detail.correct_answer.is_empty() {
         "暂无答案".to_owned()
     } else {
@@ -933,9 +1033,8 @@ pub(super) async fn question(
         markdown(&detail.explanation)
     };
     body.push_str(&format!(
-        "{}{}<h2>答案</h2><p class=\"watch-answer\">{answer}</p><details class=\"watch-fold\" open><summary>原始解析</summary>{explanation}</details>",
-        markdown(&detail.question.stem),
-        markdown(&detail.question.options_markdown)
+        "{}{options}<h2>答案</h2><p class=\"watch-answer\">{answer}</p><details class=\"watch-fold\" open><summary>原始解析</summary>{explanation}</details>",
+        markdown(&detail.question.stem)
     ));
     if let Some(axum::Extension(ai)) = ai {
         match ai.state(&id).await {
@@ -1300,25 +1399,15 @@ pub(super) async fn ai_item(
     if let Some(text) = question.get("question").and_then(|v| v.as_str()) {
         body.push_str(&markdown(text));
     }
-    if let Some(options) = question.get("options").and_then(|v| v.as_array()) {
-        body.push_str(r#"<ul class="watch-options">"#);
-        for (n, option) in options.iter().enumerate() {
-            if let Some(text) = option.as_str() {
-                body.push_str(&format!(
-                    r#"<li>{}. {}</li>"#,
-                    char::from(b'A' + u8::try_from(n.min(25)).unwrap_or(0)),
-                    inline_markdown(text)
-                ));
-            }
-        }
-        body.push_str("</ul>");
-    }
-    if let Some(answer) = question
+    let correct = question
         .get("correct_index")
         .and_then(|v| v.as_u64())
         .and_then(|v| u8::try_from(v).ok())
-        .filter(|v| *v < 26)
-    {
+        .filter(|v| *v < 26);
+    if let Some(options) = question.get("options").and_then(|v| v.as_array()) {
+        body.push_str(&render_ai_options(options, correct));
+    }
+    if let Some(answer) = correct {
         body.push_str(&format!(
             "<h2>答案</h2><p class=\"watch-answer\">{}</p>",
             char::from(b'A' + answer)
@@ -1642,7 +1731,10 @@ pub(super) async fn login(
 
 #[cfg(test)]
 mod tests {
-    use super::{append_review, inline_markdown, markdown, render_ai_state, study_image};
+    use super::{
+        append_review, inline_markdown, markdown, render_ai_options, render_ai_state,
+        render_question_options, study_image,
+    };
 
     #[test]
     fn markdown_escapes_raw_html_and_unsafe_destinations() {
@@ -1808,5 +1900,39 @@ mod tests {
         assert!(html.contains("正在思考…"), "{html}");
         assert!(html.contains("watch-ai-error"), "{html}");
         assert!(!html.contains("<script>"), "{html}");
+    }
+
+    #[test]
+    fn question_options_mark_correct_and_selected_wrong_choices() {
+        let html = render_question_options(
+            "- A. 错误项\n- B. 正确项\n- C. 干扰项\n- D. 其他项",
+            &["B".into()],
+            &["D".into()],
+        )
+        .expect("options");
+        assert!(
+            html.contains(r#"<li class="watch-option watch-option-wrong">"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<li class="watch-option watch-option-correct">"#),
+            "{html}"
+        );
+        assert_eq!(html.matches("watch-option-correct").count(), 1, "{html}");
+        assert_eq!(html.matches("watch-option-wrong").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn ai_options_mark_only_the_correct_choice() {
+        let options = vec![
+            serde_json::json!("甲"),
+            serde_json::json!("乙"),
+            serde_json::json!("丙"),
+            serde_json::json!("丁"),
+        ];
+        let html = render_ai_options(&options, Some(2));
+        assert_eq!(html.matches("watch-option-correct").count(), 1, "{html}");
+        assert_eq!(html.matches("watch-option-wrong").count(), 0, "{html}");
+        assert!(html.contains("C</span>丙"), "{html}");
     }
 }

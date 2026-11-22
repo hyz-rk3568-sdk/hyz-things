@@ -35,6 +35,7 @@ test('watch login and read-only question navigation work without JavaScript', as
     mode: 'module', paper_id: null, module: '资料分析', category: null, collection_id: null, filters: {},
   } });
   expect(sessionResponse.ok()).toBeTruthy();
+  const moduleSession = await sessionResponse.json() as { id: string; items: Array<{ question_id: string }> };
   const drillResponse = await page.request.post('/api/v1/question-bank/practice/sessions', { headers, data: {
     mode: 'drill', paper_id: null, module: null, category: null, collection_id: 'xiaop-2026-shuliang', filters: {},
   } });
@@ -58,7 +59,7 @@ test('watch login and read-only question navigation work without JavaScript', as
   await watch.getByRole('link', { name: /行测真题训练端到端样卷/ }).click();
   await expect(watch.getByText('材料中的正确选项是什么？').first()).toBeVisible();
   await expect(watch.getByText('原始解析：B 是正确项。').first()).toBeVisible();
-  await expect(watch.locator('li').filter({ hasText: '正确项' }).first()).toBeVisible();
+  await expect(watch.locator('.watch-option-correct')).toContainText('正确项');
   const favoriteNavigation = watch.locator('nav a').filter({ hasText: /上一题|下一题/ }).first();
   await expect(favoriteNavigation).toHaveAttribute('href', /\?source=favorites/);
   await favoriteNavigation.click();
@@ -73,9 +74,15 @@ test('watch login and read-only question navigation work without JavaScript', as
   const recordHref = await recordLink.getAttribute('href');
   const recordQuestion = recordHref?.match(/\/watch\/module\/question\/([^?]+)/)?.[1];
   expect(recordQuestion).toBeTruthy();
+  expect((await page.request.post(`/api/v1/question-bank/practice/sessions/${moduleSession.id}/answers/${recordQuestion}`, {
+    headers,
+    data: { answer: ['D'] },
+  })).ok()).toBeTruthy();
   await createCard(recordQuestion!);
   await recordLink.click();
   await expect(watch.getByText('原始解析：B 是正确项。')).toBeVisible();
+  await expect(watch.locator('.watch-option-correct')).toContainText('正确项');
+  await expect(watch.locator('.watch-option-wrong')).toContainText('其他项');
   await expect(watch.locator('summary').filter({ hasText: '卡片正面' })).toBeVisible();
   await watch.locator('summary').filter({ hasText: '卡片背面' }).click();
   await expect(watch.getByText('关联卡片背面')).toBeVisible();
@@ -175,6 +182,7 @@ test('watch shows saved AI practice favorites, history, cards, and AI review', a
       const aiFold = watch.locator('.watch-fold').filter({ hasText: 'AI 解析与追问' });
       await expect(aiFold.getByRole('heading', { name: '解析' })).toBeVisible();
       await expect(aiFold.locator('li').filter({ hasText: '蓝色标记间隔 5' })).toBeVisible();
+      await expect(watch.locator('.watch-option-correct')).toHaveCount(1);
       await expect(aiFold.locator('img')).toBeVisible();
       await expect.poll(() => aiFold.locator('img').evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
       const aiImageBox = await aiFold.locator('img').boundingBox();
@@ -296,7 +304,8 @@ test('watch renders math with KaTeX and keeps layered sections distinct', async 
   await watch.getByRole('link', { name: /1 · quantitative模拟题/ }).click();
   await expect(watch.locator('.katex').first()).toBeVisible();
   const firstOption = watch.locator('.watch-options li').first();
-  await expect(firstOption).toContainText('A. 甲');
+  await expect(firstOption.locator('.watch-option-label')).toHaveText('A');
+  await expect(firstOption).toContainText('甲');
   await expect(firstOption.locator('p')).toHaveCount(0);
   await expect(watch.locator('.watch-answer')).toBeVisible();
   const longFormula = watch.locator('.watch-fold[open] .katex-display').last();
