@@ -1190,7 +1190,7 @@ async fn watch_logic_history_and_question_use_the_real_application_port() {
         .find("<details class=\"watch-fold\" open><summary>原始解析</summary>")
         .expect("open original explanation");
     let ai = question
-        .find("<details class=\"watch-fold\"><summary>AI 解析与追问</summary>")
+        .find("<details class=\"watch-fold watch-ai\"><summary>AI 解析与追问</summary>")
         .expect("collapsed AI review");
     let card = question
         .find("<details class=\"watch-fold\"><summary>卡片正面</summary>")

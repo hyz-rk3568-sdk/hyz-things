@@ -1,5 +1,7 @@
 use super::*;
-use crate::domain::ai_practice::{AiPracticeAgentState, AiPracticeModule, AiPracticeQuestionId};
+use crate::domain::ai_practice::{
+    AiPracticeAgentState, AiPracticeMessage, AiPracticeModule, AiPracticeQuestionId,
+};
 use axum::{
     extract::Form,
     response::{Html, Redirect},
@@ -392,21 +394,18 @@ fn normalize_inline_latex(line: &str) -> String {
     output
 }
 
-fn append_review<'a>(body: &mut String, messages: impl IntoIterator<Item = (&'a str, &'a str)>) {
-    body.push_str("<details class=\"watch-fold\"><summary>AI 解析与追问</summary>");
+fn render_review<'a>(messages: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let mut html = String::new();
     let mut previous: Option<&'static str> = None;
     for (role, content) in messages {
         if content.trim().is_empty() {
             continue;
         }
         let label = if role == "user" { "提问" } else { "AI" };
-        if previous != Some(label) {
-            body.push_str(&format!("<h3>{label}</h3>"));
-            previous = Some(label);
-        }
-        body.push_str(&markdown(content));
+        push_ai_role(&mut html, label, &mut previous);
+        html.push_str(&markdown(content));
     }
-    body.push_str("</details>");
+    html
 }
 
 fn push_ai_role(html: &mut String, label: &'static str, previous: &mut Option<&'static str>) {
@@ -417,39 +416,88 @@ fn push_ai_role(html: &mut String, label: &'static str, previous: &mut Option<&'
     *previous = Some(label);
 }
 
-/// Render an AI practice transcript for the watch. Tool executions keep their
-/// place between messages so a streaming turn shows what the agent is doing.
+fn render_tool_activity(messages: &[&AiPracticeMessage]) -> String {
+    let tools = messages
+        .iter()
+        .filter_map(|message| message.tool.as_ref())
+        .collect::<Vec<_>>();
+    let Some(last) = tools.last() else {
+        return String::new();
+    };
+    let status = if tools.iter().any(|tool| tool.status == "running") {
+        "running"
+    } else if tools.iter().any(|tool| tool.status == "failed") {
+        "failed"
+    } else if tools.iter().all(|tool| tool.status == "stopped") {
+        "stopped"
+    } else {
+        "completed"
+    };
+    let command = if last.detail.trim().is_empty() {
+        last.name.as_str()
+    } else {
+        last.detail.as_str()
+    };
+    let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut html = format!(
+        r#"<details class="watch-tool-history watch-tool-{status}"><summary><span class="watch-tool-command">{}</span></summary><div class="watch-tool-list">"#,
+        escape(&command)
+    );
+    for tool in tools {
+        let detail = if tool.detail.trim().is_empty() {
+            String::new()
+        } else {
+            markdown(&tool.detail)
+        };
+        html.push_str(&format!(
+            r#"<div class="watch-tool-item"><div class="watch-tool-name">{} · {}</div>{detail}</div>"#,
+            escape(&tool.name),
+            escape(&tool.status),
+        ));
+    }
+    html.push_str("</div></details>");
+    html
+}
+
+/// Render an AI practice transcript for the watch. Consecutive tool messages
+/// stay in one collapsible activity row whose summary is the latest command.
 fn render_ai_state(state: &AiPracticeAgentState) -> String {
     let mut html = String::new();
     let mut previous: Option<&'static str> = None;
-    for message in &state.messages {
-        if let Some(tool) = message.tool.as_ref() {
-            let open = if tool.status == "running" {
-                " open"
-            } else {
-                ""
-            };
-            let detail = if tool.detail.trim().is_empty() {
-                String::new()
-            } else {
-                markdown(&tool.detail)
-            };
-            html.push_str(&format!(
-                r#"<details class="watch-tool"{open}><summary>工具 · {} · {}</summary>{detail}</details>"#,
-                escape(&tool.name),
-                escape(&tool.status),
-            ));
-        }
-        if message.content.trim().is_empty() {
+    let mut index = 0;
+    while index < state.messages.len() {
+        if state.messages[index].tool.is_some() {
+            let start = index;
+            while index < state.messages.len() && state.messages[index].tool.is_some() {
+                index += 1;
+            }
+            let tools = state.messages[start..index].iter().collect::<Vec<_>>();
+            html.push_str(&render_tool_activity(&tools));
+            for message in &state.messages[start..index] {
+                if message.content.trim().is_empty() {
+                    continue;
+                }
+                let label = if message.role == "user" {
+                    "提问"
+                } else {
+                    "AI"
+                };
+                push_ai_role(&mut html, label, &mut previous);
+                html.push_str(&markdown(&message.content));
+            }
             continue;
         }
-        let label = if message.role == "user" {
-            "提问"
-        } else {
-            "AI"
-        };
-        push_ai_role(&mut html, label, &mut previous);
-        html.push_str(&markdown(&message.content));
+        let message = &state.messages[index];
+        if !message.content.trim().is_empty() {
+            let label = if message.role == "user" {
+                "提问"
+            } else {
+                "AI"
+            };
+            push_ai_role(&mut html, label, &mut previous);
+            html.push_str(&markdown(&message.content));
+        }
+        index += 1;
     }
     if !state.partial.trim().is_empty() {
         push_ai_role(&mut html, "AI", &mut previous);
@@ -470,6 +518,11 @@ fn render_ai_state(state: &AiPracticeAgentState) -> String {
             r#"<p class="watch-ai-error">出错：{}</p>"#,
             escape(error)
         ));
+    }
+    if html.is_empty() {
+        html.push_str(
+            r#"<p class="watch-ai-empty">还没有 AI 解析。输入问题后点击发送，AI 会开始解题。</p>"#,
+        );
     }
     html
 }
@@ -583,24 +636,235 @@ fn append_ai_conversation(
     csrf: &str,
     state: Option<&AiPracticeAgentState>,
 ) {
-    let Some(state) = state else {
-        return;
+    let empty = AiPracticeAgentState {
+        status: String::new(),
+        messages: Vec::new(),
+        partial: String::new(),
+        error: None,
     };
-    if state.messages.is_empty()
-        && state.partial.trim().is_empty()
-        && state.status != "running"
-        && state.error.is_none()
-    {
-        return;
-    }
+    let state = state.unwrap_or(&empty);
     let rendered = render_ai_state(state);
+    let started = !state.messages.is_empty()
+        || !state.partial.trim().is_empty()
+        || state.status == "running"
+        || state.error.is_some();
+    let (label, placeholder) = if started {
+        ("继续追问", "例如：这一步为什么？")
+    } else {
+        ("向 AI 提问", "例如：请解答本题")
+    };
     let events = format!("/watch/{route_module}/item/{id}/{index}/events");
     body.push_str(&format!(
-        r#"<details class="watch-fold watch-ai"><summary>AI 解析与追问</summary><div class="watch-ai-transcript" id="watch-ai-transcript">{rendered}</div><form class="watch-ai-composer" id="watch-ai-composer" data-events="{}" data-module="{}" data-session="{}" data-index="{index}" data-csrf="{}"><label for="watch-ai-message">继续追问</label><textarea id="watch-ai-message" name="message" rows="2" placeholder="例如：这一步为什么？"></textarea><div class="watch-ai-actions"><button type="submit">发送</button><button type="button" id="watch-ai-stop" hidden>停止</button></div><p class="watch-ai-status" id="watch-ai-status" role="status"></p></form><noscript><p class="watch-note">发送追问需要 JavaScript。</p></noscript></details><script src="/watch/ai.js" defer></script>"#,
+        r#"<details class="watch-fold watch-ai"><summary>AI 解析与追问</summary><div class="watch-ai-transcript" id="watch-ai-transcript">{rendered}</div><form class="watch-ai-composer" id="watch-ai-composer" data-events="{}" data-module="{}" data-session="{}" data-index="{index}" data-csrf="{}"><label for="watch-ai-message">{label}</label><textarea id="watch-ai-message" name="message" rows="2" enterkeyhint="send" placeholder="{placeholder}"></textarea><div class="watch-ai-actions"><button type="submit">发送</button><button type="button" id="watch-ai-stop" hidden>停止</button></div><p class="watch-ai-status" id="watch-ai-status" role="status"></p></form><noscript><p class="watch-note">发送 AI 提问需要 JavaScript。</p></noscript></details><script src="/watch/ai.js" defer></script>"#,
         escape(&events),
         escape(wire_module),
         escape(id),
         escape(csrf),
+    ));
+}
+
+/// Render the tool calls of a running question-bank AI review. The watch shows
+/// one folded activity row with the latest command clamped to two lines.
+fn render_question_tools(
+    progress: &[crate::adapters::outbound::question_bank_ai::AiReviewStreamEventV1],
+) -> String {
+    struct Tool {
+        id: String,
+        name: String,
+        status: String,
+        command: String,
+    }
+    let mut tools: Vec<Tool> = Vec::new();
+    for event in progress {
+        let payload = &event.payload;
+        let id = payload
+            .get("item_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let name = payload
+            .get("tool")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("工具");
+        match event.kind.as_str() {
+            "tool_started" => {
+                let command = payload
+                    .get("details")
+                    .and_then(|details| details.get("command"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if let Some(tool) = tools.iter_mut().rev().find(|tool| tool.id == id) {
+                    tool.name = name.to_owned();
+                    tool.status = "running".to_owned();
+                    tool.command = command;
+                } else {
+                    tools.push(Tool {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        status: "running".to_owned(),
+                        command,
+                    });
+                }
+            }
+            "tool_finished" => {
+                if let Some(tool) = tools.iter_mut().rev().find(|tool| tool.id == id) {
+                    tool.status = payload
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("completed")
+                        .to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(last) = tools.last() else {
+        return String::new();
+    };
+    let status = if tools.iter().any(|tool| tool.status == "running") {
+        "running"
+    } else if tools.iter().any(|tool| tool.status == "failed") {
+        "failed"
+    } else if tools.iter().all(|tool| tool.status == "stopped") {
+        "stopped"
+    } else {
+        "completed"
+    };
+    let command = if last.command.trim().is_empty() {
+        last.name.as_str()
+    } else {
+        last.command.as_str()
+    };
+    let mut html = format!(
+        r#"<details class="watch-tool-history watch-tool-{status}"><summary><span class="watch-tool-command">{}</span></summary><div class="watch-tool-list">"#,
+        escape(command)
+    );
+    for tool in &tools {
+        let detail = if tool.command.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="watch-tool-detail">{}</div>"#,
+                escape(&tool.command)
+            )
+        };
+        html.push_str(&format!(
+            r#"<div class="watch-tool-item"><div class="watch-tool-name">{} · {}</div>{detail}</div>"#,
+            escape(&tool.name),
+            escape(&tool.status),
+        ));
+    }
+    html.push_str("</div></details>");
+    html
+}
+
+#[derive(Serialize)]
+struct WatchQuestionAiEvent {
+    html: String,
+    status: String,
+    error: Option<String>,
+    has_messages: bool,
+}
+
+fn render_question_ai_state(
+    review: Option<&crate::domain::question_bank::AiReviewState>,
+    progress: &[crate::adapters::outbound::question_bank_ai::AiReviewStreamEventV1],
+    partial: &str,
+    live_status: Option<&str>,
+) -> WatchQuestionAiEvent {
+    let status = live_status
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| review.map(|review| review.status.clone()))
+        .unwrap_or_else(|| "unavailable".to_owned());
+    let error = review
+        .and_then(|review| review.error.clone())
+        .filter(|value| !value.trim().is_empty());
+    let has_messages = review.is_some_and(|review| !review.messages.is_empty());
+    let mut html = String::new();
+    let mut previous: Option<&'static str> = None;
+    if let Some(review) = review {
+        html.push_str(&render_review(
+            review
+                .messages
+                .iter()
+                .map(|message| (message.role.as_str(), message.content.as_str())),
+        ));
+    }
+    if status == "running" {
+        html.push_str(&render_question_tools(progress));
+        if partial.trim().is_empty() {
+            html.push_str(r#"<p class="watch-ai-thinking">正在生成…</p>"#);
+        } else {
+            push_ai_role(&mut html, "AI", &mut previous);
+            html.push_str(&format!(
+                r#"<div class="watch-ai-partial">{}<span class="watch-ai-cursor"></span></div>"#,
+                markdown(partial)
+            ));
+        }
+    }
+    if let Some(error) = error.as_deref() {
+        html.push_str(&format!(
+            r#"<p class="watch-ai-error">出错：{}</p>"#,
+            escape(error)
+        ));
+    }
+    if html.is_empty() {
+        html.push_str(if status == "unavailable" {
+            r#"<p class="watch-ai-empty">AI 解析暂不可用。</p>"#
+        } else {
+            r#"<p class="watch-ai-empty">还没有 AI 解析。输入问题后点击发送，AI 会开始解题。</p>"#
+        });
+    }
+    WatchQuestionAiEvent {
+        html,
+        status,
+        error,
+        has_messages,
+    }
+}
+
+fn append_question_ai(
+    body: &mut String,
+    route_module: &str,
+    question_id: &str,
+    csrf: &str,
+    review: Option<&crate::domain::question_bank::AiReviewState>,
+    available: bool,
+) {
+    if !available {
+        body.push_str(
+            r#"<details class="watch-fold watch-ai"><summary>AI 解析与追问</summary><p class="watch-ai-empty">AI 解析暂不可用。</p></details>"#,
+        );
+        return;
+    }
+    let snapshot = render_question_ai_state(review, &[], "", None);
+    let started = snapshot.has_messages || snapshot.status == "running";
+    let (label, action) = if started {
+        ("继续追问", "发送追问")
+    } else {
+        ("生成 AI 解析", "生成 AI 解析")
+    };
+    let placeholder = if started {
+        "例如：这一步为什么？"
+    } else {
+        "可留空直接生成，或输入你的问题"
+    };
+    let endpoint = format!("/api/v1/question-bank/practice/questions/{question_id}/ai");
+    let events = format!("/watch/{route_module}/question/{question_id}/ai/events");
+    let state_url = format!("/watch/{route_module}/question/{question_id}/ai/state");
+    let stop = format!("{endpoint}/stop");
+    let delete_hidden = if started { "" } else { " hidden" };
+    body.push_str(&format!(
+        r#"<details class="watch-fold watch-ai watch-question-ai"><summary>AI 解析与追问</summary><div class="watch-ai-transcript" id="watch-ai-transcript">{rendered}</div><form class="watch-ai-composer" id="watch-ai-composer" data-events="{}" data-state="{}" data-endpoint="{}" data-stop="{}" data-csrf="{}" data-started="{started}"><label for="watch-ai-message">{label}</label><textarea id="watch-ai-message" name="message" rows="2" enterkeyhint="send" placeholder="{placeholder}"></textarea><div class="watch-ai-actions"><button type="submit" id="watch-ai-send">{action}</button><button type="button" id="watch-ai-stop" hidden>停止</button><button type="button" id="watch-ai-delete"{delete_hidden}>删除</button></div><p class="watch-ai-status" id="watch-ai-status" role="status"></p></form><noscript><p class="watch-note">生成 AI 解析需要 JavaScript。</p></noscript></details><script src="/watch/question-ai.js" defer></script>"#,
+        escape(&events),
+        escape(&state_url),
+        escape(&endpoint),
+        escape(&stop),
+        escape(csrf),
+        rendered = snapshot.html,
     ));
 }
 
@@ -746,6 +1010,16 @@ pub(super) async fn ai_script() -> impl IntoResponse {
             (header::CACHE_CONTROL, DEFAULT_ASSET_CACHE_CONTROL),
         ],
         include_str!("watch-ai.js"),
+    )
+}
+
+pub(super) async fn question_ai_script() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, DEFAULT_ASSET_CACHE_CONTROL),
+        ],
+        include_str!("watch-question-ai.js"),
     )
 }
 
@@ -1036,20 +1310,19 @@ pub(super) async fn question(
         "{}{options}<h2>答案</h2><p class=\"watch-answer\">{answer}</p><details class=\"watch-fold\" open><summary>原始解析</summary>{explanation}</details>",
         markdown(&detail.question.stem)
     ));
-    if let Some(axum::Extension(ai)) = ai {
-        match ai.state(&id).await {
-            Ok(review) if !review.messages.is_empty() => {
-                append_review(
-                    &mut body,
-                    review
-                        .messages
-                        .iter()
-                        .map(|message| (message.role.as_str(), message.content.as_str())),
-                );
-            }
-            Ok(_) => {}
-            Err(_) => body.push_str("<p>AI 解析暂不可用</p>"),
+    match ai {
+        Some(axum::Extension(ai)) => {
+            let review = ai.state(&id).await.ok();
+            append_question_ai(
+                &mut body,
+                &module,
+                &id,
+                &state.csrf_token,
+                review.as_ref(),
+                true,
+            );
         }
+        None => append_question_ai(&mut body, &module, &id, &state.csrf_token, None, false),
     }
     if let Some(flashcards) = state.flashcards.as_ref() {
         append_related_card(&mut body, flashcards, &question_id).await;
@@ -1653,6 +1926,183 @@ pub(super) async fn ai_events(
     response
 }
 
+struct WatchQuestionAiConnection {
+    state: AppState,
+    headers: HeaderMap,
+    service: Arc<crate::adapters::outbound::question_bank_ai::QuestionBankAiService>,
+    identity: (String, String),
+    receiver: BroadcastReceiver<crate::adapters::outbound::question_bank_ai::StreamMessage>,
+    review: crate::domain::question_bank::AiReviewState,
+    snapshot: Option<crate::adapters::outbound::question_bank_ai::AiReviewStreamSnapshot>,
+    last_emit: Instant,
+    next_authorization: tokio::time::Instant,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+pub(super) async fn question_ai_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((module, id)): Path<(String, String)>,
+    ai: Option<
+        axum::Extension<Arc<crate::adapters::outbound::question_bank_ai::QuestionBankAiService>>,
+    >,
+) -> Response {
+    if !matches!(module.as_str(), "module" | "drill") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(response) = authorize_watch_read(&state, &headers).await {
+        return response;
+    }
+    let Some(axum::Extension(service)) = ai else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let scope = crate::adapters::outbound::question_bank_ai::AiReviewScope::Analysis;
+    let Ok(identity) = service.stream_identity_in_scope(&id, scope).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(permit) = service.stream_permit() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(review) = service.state_in_scope(&id, scope).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (snapshot, receiver) = service.stream_subscribe(&identity, &review.status);
+    let connection = WatchQuestionAiConnection {
+        state,
+        headers,
+        service,
+        identity,
+        receiver,
+        review,
+        snapshot: Some(snapshot),
+        last_emit: Instant::now() - Duration::from_millis(200),
+        next_authorization: tokio::time::Instant::now() + Duration::from_secs(2),
+        _permit: permit,
+    };
+    let stream = futures_util::stream::unfold(connection, move |mut connection| async move {
+        loop {
+            if let Some(snapshot) = connection.snapshot.take() {
+                let event = render_question_ai_state(
+                    Some(&connection.review),
+                    &snapshot.progress,
+                    &snapshot.text,
+                    Some(&snapshot.status),
+                );
+                let data = serde_json::to_string(&event).ok()?;
+                return Some((
+                    Ok::<_, Infallible>(axum::response::sse::Event::default().data(data)),
+                    connection,
+                ));
+            }
+            let received = tokio::select! {
+                value = connection.receiver.recv() => Some(value),
+                _ = tokio::time::sleep_until(connection.next_authorization) => {
+                    if authorize_watch_read(&connection.state, &connection.headers)
+                        .await
+                        .is_err()
+                    {
+                        return None;
+                    }
+                    connection.next_authorization =
+                        tokio::time::Instant::now() + Duration::from_secs(2);
+                    continue;
+                }
+            };
+            let message = match received {
+                Some(Ok(message)) => message,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if let Ok(review) = connection
+                        .service
+                        .state_in_scope(&connection.identity.0, scope)
+                        .await
+                    {
+                        connection.review = review;
+                    }
+                    connection.snapshot = Some(
+                        connection
+                            .service
+                            .stream_snapshot(&connection.identity, &connection.review.status),
+                    );
+                    continue;
+                }
+                None => return None,
+            };
+            if !crate::adapters::outbound::question_bank_ai::QuestionBankAiService::stream_matches(
+                &message,
+                &connection.identity,
+            ) {
+                continue;
+            }
+            if matches!(
+                message.event.kind.as_str(),
+                "run_finished" | "run_failed" | "run_stopped" | "reset"
+            ) {
+                if let Ok(review) = connection
+                    .service
+                    .state_in_scope(&connection.identity.0, scope)
+                    .await
+                {
+                    connection.review = review;
+                }
+            }
+            let mut snapshot = connection
+                .service
+                .stream_snapshot(&connection.identity, &connection.review.status);
+            if snapshot.status == "running" {
+                let window = Duration::from_millis(100);
+                let elapsed = connection.last_emit.elapsed();
+                if elapsed < window {
+                    tokio::time::sleep(window - elapsed).await;
+                    snapshot = connection
+                        .service
+                        .stream_snapshot(&connection.identity, &connection.review.status);
+                }
+            }
+            connection.last_emit = Instant::now();
+            connection.snapshot = Some(snapshot);
+        }
+    });
+    let mut response = axum::response::sse::Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
+}
+
+pub(super) async fn question_ai_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((module, id)): Path<(String, String)>,
+    ai: Option<
+        axum::Extension<Arc<crate::adapters::outbound::question_bank_ai::QuestionBankAiService>>,
+    >,
+) -> Response {
+    if !matches!(module.as_str(), "module" | "drill") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(response) = authorize_watch_read(&state, &headers).await {
+        return response;
+    }
+    let Some(axum::Extension(service)) = ai else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let scope = crate::adapters::outbound::question_bank_ai::AiReviewScope::Analysis;
+    match service.state_in_scope(&id, scope).await {
+        Ok(review) => Json(render_question_ai_state(Some(&review), &[], "", None)).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoginForm {
@@ -1732,8 +2182,9 @@ pub(super) async fn login(
 #[cfg(test)]
 mod tests {
     use super::{
-        append_review, inline_markdown, markdown, render_ai_options, render_ai_state,
-        render_question_options, study_image,
+        append_ai_conversation, append_question_ai, inline_markdown, markdown, render_ai_options,
+        render_ai_state, render_question_ai_state, render_question_options, render_question_tools,
+        render_review, study_image,
     };
 
     #[test]
@@ -1774,21 +2225,27 @@ mod tests {
     }
 
     #[test]
-    fn append_review_skips_empty_messages_and_repeats_role_headers_only_on_change() {
-        let mut body = String::new();
-        append_review(
-            &mut body,
-            [
-                ("user", "请解答"),
-                ("assistant", ""),
-                ("assistant", "**选 D**。"),
-                ("assistant", "解析正文。"),
-                ("user", "为什么？"),
-            ],
+    fn review_skips_empty_messages_and_repeats_role_headers_only_on_change() {
+        let body = render_review([
+            ("user", "请解答"),
+            ("assistant", ""),
+            ("assistant", "**选 D**。"),
+            ("assistant", "解析正文。"),
+            ("user", "为什么？"),
+        ]);
+        assert_eq!(body.matches("watch-ai-role").count(), 3, "{body}");
+        assert_eq!(
+            body.matches(r#"<div class="watch-ai-role">AI</div>"#)
+                .count(),
+            1,
+            "{body}"
         );
-        assert_eq!(body.matches("<h3>AI</h3>").count(), 1, "{body}");
-        assert_eq!(body.matches("<h3>提问</h3>").count(), 2, "{body}");
-        assert!(!body.contains("<h3>AI</h3><h3>AI</h3>"), "{body}");
+        assert_eq!(
+            body.matches(r#"<div class="watch-ai-role">提问</div>"#)
+                .count(),
+            2,
+            "{body}"
+        );
         assert!(body.contains("<strong>选 D</strong>"), "{body}");
         assert!(body.contains("解析正文"), "{body}");
     }
@@ -1850,7 +2307,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_state_renders_tool_rows_and_one_role_header_per_turn() {
+    fn ai_state_groups_tool_activity_under_the_latest_command() {
         use crate::domain::ai_practice::{AiPracticeAgentState, AiPracticeMessage, AiPracticeTool};
         let state = AiPracticeAgentState {
             status: "running".into(),
@@ -1871,6 +2328,15 @@ mod tests {
                 },
                 AiPracticeMessage {
                     role: "assistant".into(),
+                    content: String::new(),
+                    tool: Some(AiPracticeTool {
+                        name: "command".into(),
+                        status: "running".into(),
+                        detail: "sed -n 1,120p 卡片.md".into(),
+                    }),
+                },
+                AiPracticeMessage {
+                    role: "assistant".into(),
                     content: "**答案 D**".into(),
                     tool: None,
                 },
@@ -1880,11 +2346,185 @@ mod tests {
         };
         let html = render_ai_state(&state);
         assert_eq!(html.matches("watch-ai-role").count(), 2, "{html}");
-        assert!(html.contains("watch-tool"), "{html}");
-        assert!(html.contains("command"), "{html}");
+        assert_eq!(html.matches("watch-tool-history").count(), 1, "{html}");
+        assert!(html.contains("watch-tool-running"), "{html}");
+        assert!(
+            html.contains(r#"<span class="watch-tool-command">sed -n 1,120p 卡片.md</span>"#),
+            "{html}"
+        );
+        assert_eq!(html.matches("watch-tool-item").count(), 2, "{html}");
+        assert!(html.contains("command · completed"), "{html}");
         assert!(html.contains("<strong>答案 D</strong>"), "{html}");
         assert!(html.contains("watch-ai-partial"), "{html}");
         assert!(!html.contains("watch-ai-thinking"), "{html}");
+    }
+
+    #[test]
+    fn ai_state_offers_a_composer_placeholder_when_empty() {
+        use crate::domain::ai_practice::AiPracticeAgentState;
+        let state = AiPracticeAgentState {
+            status: "idle".into(),
+            messages: Vec::new(),
+            partial: String::new(),
+            error: None,
+        };
+        let html = render_ai_state(&state);
+        assert!(html.contains("还没有 AI 解析"), "{html}");
+        assert!(!html.contains("watch-ai-thinking"), "{html}");
+    }
+
+    #[test]
+    fn ai_conversation_is_available_without_saved_messages() {
+        let mut body = String::new();
+        append_ai_conversation(
+            &mut body,
+            "quantitative",
+            "quantitative_relations",
+            "session",
+            0,
+            "csrf",
+            None,
+        );
+        assert!(body.contains("AI 解析与追问"), "{body}");
+        assert!(body.contains("还没有 AI 解析"), "{body}");
+        assert!(body.contains("向 AI 提问"), "{body}");
+        assert!(body.contains("watch-ai-composer"), "{body}");
+        assert!(
+            body.contains("/watch/quantitative/item/session/0/events"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn question_ai_offers_generation_when_no_review_is_saved() {
+        use crate::domain::question_bank::AiReviewState;
+        let review = AiReviewState {
+            question_id: "q".into(),
+            status: "idle".into(),
+            error: None,
+            messages: Vec::new(),
+        };
+        let mut body = String::new();
+        append_question_ai(
+            &mut body,
+            "module",
+            "019a3d8e-1b32-7a60-9c83-f34217a6e210",
+            "csrf",
+            Some(&review),
+            true,
+        );
+        assert!(body.contains("AI 解析与追问"), "{body}");
+        assert!(body.contains("还没有 AI 解析"), "{body}");
+        assert!(body.contains("生成 AI 解析"), "{body}");
+        assert!(body.contains("watch-question-ai"), "{body}");
+        assert!(body.contains("/watch/question-ai.js"), "{body}");
+        assert!(
+            body.contains(r#"<button type="button" id="watch-ai-delete" hidden>删除</button>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "/api/v1/question-bank/practice/questions/019a3d8e-1b32-7a60-9c83-f34217a6e210/ai"
+            ),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn question_ai_exposes_delete_once_a_review_exists() {
+        use crate::domain::question_bank::{AiReviewMessage, AiReviewState};
+        let review = AiReviewState {
+            question_id: "q".into(),
+            status: "complete".into(),
+            error: None,
+            messages: vec![AiReviewMessage {
+                id: 1,
+                role: "assistant".into(),
+                content: "答案 D。".into(),
+                created_at: 0,
+            }],
+        };
+        let mut body = String::new();
+        append_question_ai(&mut body, "module", "q", "csrf", Some(&review), true);
+        assert!(
+            body.contains(r#"<button type="button" id="watch-ai-delete">删除</button>"#),
+            "{body}"
+        );
+        assert!(body.contains("发送追问"), "{body}");
+    }
+
+    #[test]
+    fn question_tools_group_under_the_latest_command() {
+        use crate::adapters::outbound::question_bank_ai::AiReviewStreamEventV1;
+        fn event(kind: &str, payload: serde_json::Value) -> AiReviewStreamEventV1 {
+            AiReviewStreamEventV1 {
+                version: 1,
+                run_id: "run".into(),
+                seq: 1,
+                kind: kind.into(),
+                timestamp_ms: 0,
+                payload,
+            }
+        }
+        let progress = vec![
+            event(
+                "tool_started",
+                serde_json::json!({
+                    "item_id": "a",
+                    "tool": "command",
+                    "details": {"command": "rg 卡片 --files"}
+                }),
+            ),
+            event(
+                "tool_finished",
+                serde_json::json!({"item_id": "a", "tool": "command", "status": "completed"}),
+            ),
+            event(
+                "tool_started",
+                serde_json::json!({
+                    "item_id": "b",
+                    "tool": "command",
+                    "details": {"command": "sed -n 1,120p 卡片.md"}
+                }),
+            ),
+        ];
+        let html = render_question_tools(&progress);
+        assert_eq!(html.matches("watch-tool-history").count(), 1, "{html}");
+        assert!(html.contains("watch-tool-running"), "{html}");
+        assert!(
+            html.contains(r#"<span class="watch-tool-command">sed -n 1,120p 卡片.md</span>"#),
+            "{html}"
+        );
+        assert_eq!(html.matches("watch-tool-item").count(), 2, "{html}");
+    }
+
+    #[test]
+    fn question_ai_state_renders_saved_messages_without_live_tools() {
+        use crate::domain::question_bank::{AiReviewMessage, AiReviewState};
+        let review = AiReviewState {
+            question_id: "q".into(),
+            status: "complete".into(),
+            error: None,
+            messages: vec![
+                AiReviewMessage {
+                    id: 1,
+                    role: "user".into(),
+                    content: "请解答".into(),
+                    created_at: 0,
+                },
+                AiReviewMessage {
+                    id: 2,
+                    role: "assistant".into(),
+                    content: "答案 D。".into(),
+                    created_at: 0,
+                },
+            ],
+        };
+        let event = render_question_ai_state(Some(&review), &[], "", None);
+        assert!(event.has_messages);
+        assert_eq!(event.status, "complete");
+        assert!(event.html.contains("答案 D。"), "{}", event.html);
+        assert!(!event.html.contains("watch-ai-empty"), "{}", event.html);
     }
 
     #[test]

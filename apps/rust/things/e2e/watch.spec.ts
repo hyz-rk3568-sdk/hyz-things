@@ -60,6 +60,11 @@ test('watch login and read-only question navigation work without JavaScript', as
   await expect(watch.getByText('材料中的正确选项是什么？').first()).toBeVisible();
   await expect(watch.getByText('原始解析：B 是正确项。').first()).toBeVisible();
   await expect(watch.locator('.watch-option-correct')).toContainText('正确项');
+  const questionAi = watch.locator('summary').filter({ hasText: 'AI 解析与追问' });
+  await expect(questionAi).toBeVisible();
+  await questionAi.click();
+  await expect(watch.getByText('还没有 AI 解析。')).toBeVisible();
+  await expect(watch.getByRole('button', { name: '生成 AI 解析' })).toBeVisible();
   const favoriteNavigation = watch.locator('nav a').filter({ hasText: /上一题|下一题/ }).first();
   await expect(favoriteNavigation).toHaveAttribute('href', /\?source=favorites/);
   await favoriteNavigation.click();
@@ -217,7 +222,7 @@ test('watch shows saved AI practice favorites, history, cards, and AI review', a
   expect((await request.delete(`${harnessOrigin}/ai-practice-fixtures`)).ok()).toBeTruthy();
 });
 
-test('watch hides AI review when a favorite has none', async ({ page, browser, request }) => {
+test('watch offers AI review generation for a favorite without one', async ({ page, browser, request }) => {
   await resetHarness(request);
   const seed = await (await request.put(`${harnessOrigin}/ai-practice-fixtures`)).json() as { sessions: string[] };
   await loginAsAdmin(page);
@@ -232,7 +237,16 @@ test('watch hides AI review when a favorite has none', async ({ page, browser, r
   const watch = await context.newPage();
   await watch.goto('/watch/quantitative/favorites');
   await watch.getByRole('link', { name: 'quantitative模拟题', exact: true }).first().click();
-  await expect(watch.locator('summary').filter({ hasText: 'AI 解析与追问' })).toHaveCount(0);
+  const aiFold = watch.locator('summary').filter({ hasText: 'AI 解析与追问' });
+  await expect(aiFold).toBeVisible();
+  await aiFold.click();
+  await expect(watch.getByText('还没有 AI 解析。输入问题后点击发送，AI 会开始解题。')).toBeVisible();
+  await expect(watch.getByLabel('向 AI 提问')).toBeVisible();
+  await watch.getByLabel('向 AI 提问').fill('请解释');
+  await watch.getByRole('button', { name: '发送' }).click();
+  await expect(watch.getByText('按当前方法卡求解。')).toBeVisible({ timeout: 15000 });
+  await expect(watch.locator('#watch-ai-stop')).toBeHidden({ timeout: 15000 });
+  await expect(watch.locator('.watch-tool-history').first()).toContainText('rg 卡片 --files');
   await expect(watch.locator('summary').filter({ hasText: '原始解析' })).toBeVisible();
   const favoriteNavigation = watch.locator('nav a').filter({ hasText: /上一题|下一题/ }).first();
   await expect(favoriteNavigation).toHaveAttribute('href', /\?source=favorites/);
@@ -264,7 +278,8 @@ test('watch streams AI practice replies over SSE and can stop', async ({ page, b
   await watch.getByRole('link', { name: 'quantitative模拟题', exact: true }).first().click();
   await watch.locator('summary').filter({ hasText: 'AI 解析与追问' }).click();
   await expect(watch.getByText('按当前方法卡求解。')).toBeVisible();
-  await expect(watch.locator('.watch-tool summary').first()).toContainText('command');
+  await expect(watch.locator('.watch-tool-history summary').first()).toContainText('rg 卡片 --files');
+  await expect(watch.locator('.watch-tool-history .watch-tool-command').first()).toHaveCSS('overflow', 'hidden');
 
   await watch.locator('#watch-ai-message').fill('阻塞模式');
   await watch.getByRole('button', { name: '发送' }).click();
@@ -275,7 +290,8 @@ test('watch streams AI practice replies over SSE and can stop', async ({ page, b
 
   await watch.locator('#watch-ai-message').fill('继续');
   await watch.getByRole('button', { name: '发送' }).click();
-  await expect.poll(() => watch.locator('.watch-tool').count()).toBeGreaterThan(1);
+  await expect.poll(() => watch.locator('.watch-tool-history').count()).toBeGreaterThan(1);
+  await expect(watch.locator('.watch-tool-history summary').last()).toContainText('rg 卡片 --files');
   await expect(watch.locator('#watch-ai-stop')).toBeHidden({ timeout: 15000 });
   expect(errors).toEqual([]);
   await watch.screenshot({ path: testInfo.outputPath('watch-ai-sse.png'), fullPage: true });

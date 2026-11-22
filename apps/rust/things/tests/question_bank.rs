@@ -3563,7 +3563,7 @@ async fn watch_question_options_are_rendered_as_markdown() {
         .text()
         .await
         .unwrap();
-    assert!(page.contains("<li>"));
+    assert!(page.contains("<li class=\"watch-option"));
     server.abort();
 }
 
@@ -3646,9 +3646,12 @@ async fn watch_question_shows_saved_ai_review_and_follow_up() {
         .find("<details class=\"watch-fold\" open><summary>原始解析</summary>")
         .expect("open original explanation");
     let ai = page
-        .find("<details class=\"watch-fold\"><summary>AI 解析与追问</summary>")
+        .find(
+            "<details class=\"watch-fold watch-ai watch-question-ai\"><summary>AI 解析与追问</summary>",
+        )
         .expect("collapsed AI review");
     assert!(explanation < ai);
+    assert!(page.contains("/watch/question-ai.js"));
     server.abort();
 }
 

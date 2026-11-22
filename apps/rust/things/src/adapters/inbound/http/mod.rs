@@ -747,10 +747,19 @@ fn app_with_assets(
         .route("/watch/katex.js", get(watch::katex_script))
         .route("/watch/math.js", get(watch::math_script))
         .route("/watch/ai.js", get(watch::ai_script))
+        .route("/watch/question-ai.js", get(watch::question_ai_script))
         .route("/watch/fonts/{font}", get(watch::font))
         .route("/watch/{module}", get(watch::module))
         .route("/watch/{module}/{view}", get(watch::list))
         .route("/watch/{module}/question/{id}", get(watch::question))
+        .route(
+            "/watch/{module}/question/{id}/ai/events",
+            get(watch::question_ai_events),
+        )
+        .route(
+            "/watch/{module}/question/{id}/ai/state",
+            get(watch::question_ai_state),
+        )
         .route("/watch/{module}/record/{id}", get(watch::record))
         .route("/watch/{module}/item/{id}/{index}", get(watch::ai_item))
         .route(

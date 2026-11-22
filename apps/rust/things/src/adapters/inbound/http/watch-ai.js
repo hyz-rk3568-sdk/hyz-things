@@ -5,6 +5,8 @@
   var stopButton = document.getElementById('watch-ai-stop');
   if (!form || !transcript || !statusLine || !stopButton) return;
 
+  var input = form.elements.message;
+
   var eventsUrl = form.getAttribute('data-events');
   var csrf = form.getAttribute('data-csrf');
   var moduleName = form.getAttribute('data-module');
@@ -84,7 +86,6 @@
   form.addEventListener('submit', function (event) {
     event.preventDefault();
     if (busy) return;
-    var input = form.elements.message;
     var message = (input.value || '').trim() || '请解答本题';
     setBusy(true);
     setStatus('正在发送…');

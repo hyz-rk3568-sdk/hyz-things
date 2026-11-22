@@ -95,6 +95,7 @@ pre { max-width: 100%; overflow: auto; }
   font-weight: 600;
 }
 .watch-ai-partial { opacity: .85; }
+.watch-ai-empty { font-size: .85rem; opacity: .75; }
 .watch-ai-cursor {
   display: inline-block;
   width: .35rem;
@@ -114,22 +115,66 @@ pre { max-width: 100%; overflow: auto; }
   font-size: .85rem;
   color: #8c2525;
 }
-.watch-tool {
+.watch-tool-history {
   display: block;
-  margin: .3rem 0;
+  margin: .35rem 0;
   border: 1px solid #d8d8e0;
   border-radius: .4rem;
   background: #f7f5ff;
   box-sizing: border-box;
 }
-.watch-tool > summary {
+.watch-tool-history > summary {
+  display: block;
   padding: .3rem .45rem;
   color: #5941a9;
   font-size: .78rem;
   cursor: pointer;
+  list-style: none;
 }
-.watch-tool[open] > summary { border-bottom: 1px solid #ddd; }
-.watch-tool > :not(summary) { margin: .3rem .45rem; }
+.watch-tool-history > summary::-webkit-details-marker { display: none; }
+.watch-tool-history > summary::marker { content: ""; }
+.watch-tool-history > summary::before { content: "▸ "; }
+.watch-tool-history[open] > summary::before { content: "▾ "; }
+.watch-tool-command {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  max-height: 2.5em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .72rem;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.watch-tool-history[open] .watch-tool-command {
+  display: block;
+  -webkit-line-clamp: unset;
+  max-height: none;
+  overflow: visible;
+}
+.watch-tool-history[open] > summary { border-bottom: 1px solid #ddd; }
+.watch-tool-list { margin: .3rem .45rem; }
+.watch-tool-item { margin: .35rem 0; padding-left: .4rem; border-left: 2px solid #d8d8e0; }
+.watch-tool-item:first-child { margin-top: 0; }
+.watch-tool-item:last-child { margin-bottom: 0; }
+.watch-tool-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .7rem;
+  color: #6b6880;
+}
+.watch-tool-detail {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .7rem;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  color: #33333d;
+}
+.watch-tool-running .watch-tool-command { color: #5941a9; }
+.watch-tool-failed .watch-tool-command { color: #b34141; }
+.watch-tool-stopped .watch-tool-command { color: #6b6880; }
+.watch-tool-completed .watch-tool-command { color: #2f6b45; }
 .watch-ai-composer {
   margin-top: .5rem;
   padding-top: .45rem;
@@ -161,6 +206,12 @@ pre { max-width: 100%; overflow: auto; }
 }
 .watch-ai-actions button[hidden] { display: none; }
 .watch-ai-actions #watch-ai-stop { background: #8c4a4a; }
+.watch-ai-actions #watch-ai-delete {
+  background: #fff;
+  color: #8c2525;
+  border: 1px solid #b34141;
+}
+.watch-ai-actions #watch-ai-delete:disabled { opacity: .5; }
 .watch-ai-status { min-height: 1em; margin: .25rem 0 0; font-size: .75rem; color: #666; }
 @media (prefers-color-scheme: dark) {
   :root { background: #282a36; color: #f8f8f2; }
@@ -177,10 +228,20 @@ pre { max-width: 100%; overflow: auto; }
   .watch-note { color: #b8b8c8; }
   .watch-ai-role { background: #3a3550; color: #bd93f9; }
   .watch-ai-error { background: #3a2528; color: #ff9a9a; border-left-color: #c65b5b; }
-  .watch-tool { background: #30323f; border-color: #555; }
-  .watch-tool[open] > summary { border-bottom-color: #555; }
+  .watch-tool-history { background: #30323f; border-color: #555; }
+  .watch-tool-history > summary { color: #bd93f9; }
+  .watch-tool-history[open] > summary { border-bottom-color: #555; }
+  .watch-tool-list { border-color: #555; }
+  .watch-tool-item { border-left-color: #555; }
+  .watch-tool-name { color: #b8b8c8; }
+  .watch-tool-detail { color: #d8d8e8; }
+  .watch-tool-running .watch-tool-command { color: #c9b8ff; }
+  .watch-tool-completed .watch-tool-command { color: #8fd0a8; }
+  .watch-tool-failed .watch-tool-command { color: #ff9a9a; }
+  .watch-tool-stopped .watch-tool-command { color: #b8b8c8; }
   .watch-ai-composer { border-top-color: #555; }
   .watch-ai-composer textarea { background: #24252f; border-color: #555; color: #f8f8f2; }
+  .watch-ai-actions #watch-ai-delete { background: #24252f; color: #ff9a9a; }
   .watch-ai-status { color: #b8b8c8; }
   .watch-ai-cursor { background: #bd93f9; }
 }
