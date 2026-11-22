@@ -293,6 +293,13 @@ test('watch streams AI practice replies over SSE and can stop', async ({ page, b
   await watch.getByRole('button', { name: '发送' }).click();
   await expect.poll(() => watch.locator('.watch-tool-history').count()).toBeGreaterThan(1);
   await expect(watch.locator('.watch-tool-history summary').last()).toContainText('rg 卡片 --files');
+  await watch.locator('.watch-tool-history summary').last().click();
+  const toolFontSizes = await watch.locator('.watch-tool-history').last().evaluate((tools) => {
+    const summary = tools.querySelector('.watch-tool-command')!;
+    const name = tools.querySelector('.watch-tool-name')!;
+    return [getComputedStyle(summary).fontSize, getComputedStyle(name).fontSize];
+  });
+  expect(toolFontSizes).toEqual(['12px', '12px']);
   await expect(watch.locator('#watch-ai-stop')).toBeHidden({ timeout: 15000 });
   expect(errors).toEqual([]);
   await watch.screenshot({ path: testInfo.outputPath('watch-ai-sse.png'), fullPage: true });

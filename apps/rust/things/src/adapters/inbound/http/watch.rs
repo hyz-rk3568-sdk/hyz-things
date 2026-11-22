@@ -394,16 +394,26 @@ fn normalize_inline_latex(line: &str) -> String {
     output
 }
 
+fn push_review_message(
+    html: &mut String,
+    previous: &mut Option<&'static str>,
+    role: &str,
+    content: &str,
+) {
+    if content.trim().is_empty() {
+        return;
+    }
+    let label = if role == "user" { "提问" } else { "AI" };
+    push_ai_role(html, label, previous);
+    html.push_str(&markdown(content));
+}
+
+#[cfg(test)]
 fn render_review<'a>(messages: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     let mut html = String::new();
     let mut previous: Option<&'static str> = None;
     for (role, content) in messages {
-        if content.trim().is_empty() {
-            continue;
-        }
-        let label = if role == "user" { "提问" } else { "AI" };
-        push_ai_role(&mut html, label, &mut previous);
-        html.push_str(&markdown(content));
+        push_review_message(&mut html, &mut previous, role, content);
     }
     html
 }
@@ -447,7 +457,10 @@ fn render_tool_activity(messages: &[&AiPracticeMessage]) -> String {
         let detail = if tool.detail.trim().is_empty() {
             String::new()
         } else {
-            markdown(&tool.detail)
+            format!(
+                r#"<pre class="watch-tool-detail">{}</pre>"#,
+                escape(&tool.detail)
+            )
         };
         html.push_str(&format!(
             r#"<div class="watch-tool-item"><div class="watch-tool-name">{} · {}</div>{detail}</div>"#,
@@ -746,7 +759,7 @@ fn render_question_tools(
             String::new()
         } else {
             format!(
-                r#"<div class="watch-tool-detail">{}</div>"#,
+                r#"<pre class="watch-tool-detail">{}</pre>"#,
                 escape(&tool.command)
             )
         };
@@ -783,18 +796,40 @@ fn render_question_ai_state(
         .and_then(|review| review.error.clone())
         .filter(|value| !value.trim().is_empty());
     let has_messages = review.is_some_and(|review| !review.messages.is_empty());
+    let tools = render_question_tools(progress);
     let mut html = String::new();
     let mut previous: Option<&'static str> = None;
+    let mut tools_rendered = false;
     if let Some(review) = review {
-        html.push_str(&render_review(
-            review
-                .messages
-                .iter()
-                .map(|message| (message.role.as_str(), message.content.as_str())),
-        ));
+        let last_user = review
+            .messages
+            .iter()
+            .rposition(|message| message.role == "user");
+        if !tools.is_empty() && status != "running" {
+            if let Some(index) = last_user {
+                for message in &review.messages[..=index] {
+                    push_review_message(&mut html, &mut previous, &message.role, &message.content);
+                }
+                html.push_str(&tools);
+                tools_rendered = true;
+                for message in &review.messages[index + 1..] {
+                    push_review_message(&mut html, &mut previous, &message.role, &message.content);
+                }
+            } else {
+                for message in &review.messages {
+                    push_review_message(&mut html, &mut previous, &message.role, &message.content);
+                }
+            }
+        } else {
+            for message in &review.messages {
+                push_review_message(&mut html, &mut previous, &message.role, &message.content);
+            }
+        }
+    }
+    if !tools_rendered && !tools.is_empty() {
+        html.push_str(&tools);
     }
     if status == "running" {
-        html.push_str(&render_question_tools(progress));
         if partial.trim().is_empty() {
             html.push_str(r#"<p class="watch-ai-thinking">正在生成…</p>"#);
         } else {
@@ -2529,6 +2564,49 @@ mod tests {
             body.contains(r#"<button type="button" id="watch-ai-delete" hidden>删除</button>"#),
             "{body}"
         );
+    }
+
+    #[test]
+    fn completed_question_ai_keeps_tools_before_the_answer() {
+        use crate::adapters::outbound::question_bank_ai::AiReviewStreamEventV1;
+        use crate::domain::question_bank::{AiReviewMessage, AiReviewState};
+        let review = AiReviewState {
+            question_id: "q".into(),
+            status: "complete".into(),
+            error: None,
+            messages: vec![
+                AiReviewMessage {
+                    id: 1,
+                    role: "user".into(),
+                    content: "请解答".into(),
+                    created_at: 0,
+                },
+                AiReviewMessage {
+                    id: 2,
+                    role: "assistant".into(),
+                    content: "答案 D。".into(),
+                    created_at: 1,
+                },
+            ],
+        };
+        let progress = vec![AiReviewStreamEventV1 {
+            version: 1,
+            run_id: "run".into(),
+            seq: 1,
+            kind: "tool_started".into(),
+            timestamp_ms: 0,
+            payload: serde_json::json!({
+                "item_id": "a",
+                "tool": "command",
+                "details": {"command": "rg 卡片 --files"}
+            }),
+        }];
+        let event = render_question_ai_state(Some(&review), &progress, "", None);
+        let question = event.html.find("请解答").expect("question text");
+        let tools = event.html.find("watch-tool-history").expect("tool history");
+        let answer = event.html.find("答案 D。").expect("answer text");
+        assert!(question < tools && tools < answer, "{}", event.html);
+        assert!(event.html.contains("rg 卡片 --files"), "{}", event.html);
     }
 
     #[test]
