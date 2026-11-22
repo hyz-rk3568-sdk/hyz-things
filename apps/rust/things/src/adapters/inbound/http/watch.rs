@@ -403,6 +403,31 @@ fn append_review<'a>(body: &mut String, messages: impl IntoIterator<Item = (&'a 
     body.push_str("</details>");
 }
 
+async fn append_related_card(
+    body: &mut String,
+    flashcards: &crate::application::flashcards::FlashcardApplication,
+    question_id: &str,
+) {
+    let Ok(cards) = flashcards.cards_by_source_question(question_id).await else {
+        return;
+    };
+    let Some(card) = cards.into_iter().find(|card| card.active) else {
+        return;
+    };
+    for (title, text) in [
+        ("卡片正面", card.front_markdown.as_str()),
+        ("卡片背面", card.back_markdown.as_str()),
+    ] {
+        if text.trim().is_empty() {
+            continue;
+        }
+        body.push_str(&format!(
+            "<details class=\"watch-fold\"><summary>{title}</summary>{}</details>",
+            markdown_with_card_source(text, Some(&card.source_file))
+        ));
+    }
+}
+
 fn history_time(timestamp: i64) -> String {
     chrono::DateTime::from_timestamp_millis(timestamp)
         .map(|value| {
@@ -773,6 +798,7 @@ pub(super) async fn question(
         r#"<a href="{back}">‹ 返回</a><h1>第 {} 题</h1>"#,
         detail.item.number
     );
+    let question_id = detail.item.question_id.clone();
     for material in detail.materials {
         body.push_str("<h2>材料</h2>");
         body.push_str(&markdown(&material.markdown));
@@ -806,6 +832,9 @@ pub(super) async fn question(
             Ok(_) => {}
             Err(_) => body.push_str("<p>AI 解析暂不可用</p>"),
         }
+    }
+    if let Some(flashcards) = state.flashcards.as_ref() {
+        append_related_card(&mut body, flashcards, &question_id).await;
     }
     if let Some((context, previous, next)) = neighbors {
         body.push_str("<nav>");

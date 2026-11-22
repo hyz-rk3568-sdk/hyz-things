@@ -10,6 +10,27 @@ test('watch login and read-only question navigation work without JavaScript', as
   const headers = { Origin: webOrigin, 'X-HYZ-CSRF': csrf_token };
   const id = '019a3d8e-1b32-7a60-9c83-f34217a6e210';
   expect((await page.request.post(`/api/v1/question-bank/practice/favorites/${id}`, { headers, data: { favorite: true } })).ok()).toBeTruthy();
+  const createdCards = new Set<string>();
+  const createCard = async (questionId: string) => {
+    if (createdCards.has(questionId)) return;
+    const previewResponse = await page.request.get(`/api/v1/question-bank/practice/questions/${questionId}/flashcard-preview`);
+    expect(previewResponse.ok()).toBeTruthy();
+    const preview = await previewResponse.json() as { source_revision: string; eligible: boolean; recommended_target: string | null; allowed_targets: string[] };
+    expect(preview.eligible).toBeTruthy();
+    const targetDeck = preview.recommended_target ?? preview.allowed_targets[0];
+    const cardResponse = await page.request.post(`/api/v1/question-bank/practice/questions/${questionId}/flashcard`, {
+      headers,
+      data: {
+        target_deck: targetDeck,
+        back: '关联卡片背面',
+        source_revision: preview.source_revision,
+        type_confirmed: true,
+      },
+    });
+    expect(cardResponse.ok()).toBeTruthy();
+    createdCards.add(questionId);
+  };
+  await createCard(id);
   const sessionResponse = await page.request.post('/api/v1/question-bank/practice/sessions', { headers, data: {
     mode: 'module', paper_id: null, module: '资料分析', category: null, collection_id: null, filters: {},
   } });
@@ -35,21 +56,29 @@ test('watch login and read-only question navigation work without JavaScript', as
   await watch.getByRole('link', { name: '模块训练' }).click();
   await watch.getByRole('link', { name: '我的收藏' }).click();
   await watch.getByRole('link', { name: /行测真题训练端到端样卷/ }).click();
-  await expect(watch.getByText('材料中的正确选项是什么？')).toBeVisible();
-  await expect(watch.getByText('原始解析：B 是正确项。')).toBeVisible();
-  await expect(watch.locator('li').filter({ hasText: '正确项' })).toBeVisible();
+  await expect(watch.getByText('材料中的正确选项是什么？').first()).toBeVisible();
+  await expect(watch.getByText('原始解析：B 是正确项。').first()).toBeVisible();
+  await expect(watch.locator('li').filter({ hasText: '正确项' }).first()).toBeVisible();
   const favoriteNavigation = watch.locator('nav a').filter({ hasText: /上一题|下一题/ }).first();
   await expect(favoriteNavigation).toHaveAttribute('href', /\?source=favorites/);
   await favoriteNavigation.click();
   await expect(watch).toHaveURL(/\?source=favorites/);
   await watch.goBack();
-  await expect(watch.getByText('材料中的正确选项是什么？')).toBeVisible();
+  await expect(watch.getByText('材料中的正确选项是什么？').first()).toBeVisible();
   expect(await watch.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBeTruthy();
   await watch.screenshot({ path: testInfo.outputPath('watch-mobile.png'), fullPage: true });
   await watch.goto('/watch/module/history');
   await watch.getByRole('link', { name: /资料分析/ }).click();
-  await watch.getByRole('link', { name: /第 26 题/ }).click();
+  const recordLink = watch.getByRole('link', { name: /第 26 题/ });
+  const recordHref = await recordLink.getAttribute('href');
+  const recordQuestion = recordHref?.match(/\/watch\/module\/question\/([^?]+)/)?.[1];
+  expect(recordQuestion).toBeTruthy();
+  await createCard(recordQuestion!);
+  await recordLink.click();
   await expect(watch.getByText('原始解析：B 是正确项。')).toBeVisible();
+  await expect(watch.locator('summary').filter({ hasText: '卡片正面' })).toBeVisible();
+  await watch.locator('summary').filter({ hasText: '卡片背面' }).click();
+  await expect(watch.getByText('关联卡片背面')).toBeVisible();
   await watch.getByRole('link', { name: '下一题 ›' }).click();
   await expect(watch.getByText('第二题解析。')).toBeVisible();
   await watch.getByRole('link', { name: '‹ 上一题' }).click();
