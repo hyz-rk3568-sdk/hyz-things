@@ -21,6 +21,8 @@ pub(crate) struct LogicRun {
     pub paused_remaining_ms: Option<i64>,
     pub server_now_ms: i64,
     pub duration_seconds: u64,
+    #[serde(default)]
+    pub elapsed_ms: i64,
     pub questions: Vec<LogicQuestion>,
     pub answers: Vec<Option<usize>>,
 }

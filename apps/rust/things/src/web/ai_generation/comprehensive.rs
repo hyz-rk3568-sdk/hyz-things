@@ -203,11 +203,19 @@ async fn resume_preparation(
     error.set(Some("出题等待超时，可重新打开页面检查任务进度".into()));
 }
 
-// RK3568 is authoritative for deadlines: Safari and server clocks can differ.
-fn remaining_with_clock_offset(deadline_ms: i64, browser_now_ms: f64, offset_ms: f64) -> u64 {
-    ((deadline_ms as f64 - browser_now_ms - offset_ms) / 1000.0)
-        .ceil()
-        .max(0.0) as u64
+fn elapsed_with_clock_offset(
+    elapsed_ms: i64,
+    server_now_ms: i64,
+    browser_now_ms: f64,
+    offset_ms: f64,
+    paused: bool,
+) -> u64 {
+    let extra = if paused {
+        0.0
+    } else {
+        (browser_now_ms + offset_ms - server_now_ms as f64).max(0.0)
+    };
+    ((elapsed_ms.max(0) as f64 + extra) / 1000.0).floor() as u64
 }
 fn clock_offset_for_server(server_now_ms: Option<i64>) -> f64 {
     server_now_ms
@@ -625,17 +633,6 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
             });
         })
     };
-    {
-        let submit = submit.clone();
-        let deadline = run.as_ref().as_ref().and_then(|r| r.deadline_at_ms);
-        let ended = result.is_some();
-        use_effect_with((deadline, ended, *tick), move |(deadline, ended, _)| {
-            if !ended && deadline.is_some_and(|v| Date::now() >= v as f64) {
-                submit.emit(());
-            }
-            || ()
-        });
-    }
     let edit_user_prompt = {
         let generation_prompt = generation_prompt.clone();
         Callback::from(move |event: web_sys::InputEvent| {
@@ -1374,22 +1371,21 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
             active.answers.len(),
         );
         let q = &group.questions[local_index];
-        let remaining = paused_remaining
-            .map(|ms| (ms.max(0) as u64).div_ceil(1000))
-            .or_else(|| {
-                active
-                    .deadline_at_ms
-                    .map(|ms| remaining_with_clock_offset(ms, Date::now(), *clock_offset_ms))
-            })
-            .unwrap_or(1200);
-        let clock = format!("{:02}:{:02}", remaining / 60, remaining % 60);
+        let elapsed = elapsed_with_clock_offset(
+            active.elapsed_ms,
+            active.server_now_ms.unwrap_or(Date::now() as i64),
+            Date::now(),
+            *clock_offset_ms,
+            paused,
+        );
+        let clock = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
         let answers=(0..4).map(|i|{
             let id=active.id.clone();let run=run.clone();let csrf=props.csrf.clone();
             let controller=controller.clone();
             let error=error.clone();let selected=active.answers[index]==Some(i);
             html!{
                 <button type="button" class={if selected {"btn btn-primary justify-start min-h-14 h-auto text-left"}else{"btn btn-outline justify-start min-h-14 h-auto text-left"}}
-                    data-testid="analysis-choice" disabled={remaining==0} onclick={Callback::from(move |_|{
+                    data-testid="analysis-choice" disabled={*busy} onclick={Callback::from(move |_|{
                         let run=run.clone();let csrf=csrf.clone();let id=id.clone();let error=error.clone();
                         let token=(*controller).clone();
                         spawn_local(async move {
@@ -1441,9 +1437,9 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                 actions={html! {
                     <div class="flex shrink-0 items-center gap-2">
                         <TrainingStatusBar prefix="analysis" counts={active_status} mode={TrainingStatusMode::Active}/>
-                        <button type="button" class={if remaining<=60 {"btn btn-ghost font-mono text-xl text-error"}else{"btn btn-ghost font-mono text-xl"}}
+                        <button type="button" class="btn btn-ghost font-mono text-xl"
                             data-testid="analysis-clock" title={if paused {"点击继续计时"} else {"点击暂停计时"}}
-                            disabled={*busy || (remaining==0 && !paused)} onclick={toggle_pause.clone()}>{clock.clone()}</button>
+                            disabled={*busy} onclick={toggle_pause.clone()}>{clock.clone()}</button>
                         <button type="button" class="btn btn-sm btn-error btn-outline" disabled={*busy || paused}
                             onclick={{let submit=submit.clone();Callback::from(move |_|submit.emit(()))}}>{"交卷"}</button>
                     </div>
@@ -1475,7 +1471,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
         };
     }
     html! {
-        <TrainingSetupLayout test_id="analysis-setup" summary="20题 · 20分钟" detail={if ready_id.is_some() {"试卷已准备好，倒计时尚未开始"} else {"4份材料，每份5题"}}
+        <TrainingSetupLayout test_id="analysis-setup" summary="20题 · 正计时" detail={if ready_id.is_some() {"试卷已准备好，计时尚未开始"} else {"4份材料，每份5题"}}
             activity={(*activity_job).as_ref().map(|id| html! {
                 <GenerationActivity module="data-analysis" job_id={id.clone()} test_prefix="analysis"/>
             })}
@@ -1490,7 +1486,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                         {"练习记录"}
                     </button>
                 </div>
-                <p class="mt-1 text-sm text-base-content/60">{"参考历年行测真题组织模拟统计数据 · 4份材料 × 每份5题 · 20分钟"}</p>
+                <p class="mt-1 text-sm text-base-content/60">{"参考历年行测真题组织模拟统计数据 · 4份材料 × 每份5题 · 正计时"}</p>
                 <div class="mt-5 grid gap-3">
                     if !unfinished.is_empty() {
                         <div class="space-y-3 rounded-box border border-primary/30 bg-primary/5 p-4" data-testid="analysis-unfinished">
@@ -1501,7 +1497,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                                 let resume = continue_unfinished.clone();
                                 let state = if item.status == "ready" { "尚未开始" }
                                     else if item.paused_remaining_ms.is_some() { "已暂停" }
-                                    else if item.deadline_at_ms.is_some_and(|deadline| deadline as f64 <= Date::now()) { "时间已到" }
+
                                     else { "进行中" };
                                 html! {
                                     <div class="flex flex-wrap items-center justify-between gap-2 rounded-box bg-base-100 p-3" key={item.id.clone()}>
@@ -1624,7 +1620,7 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                     if ready_id.is_some() {
                         <div class="rounded-box border border-success/40 bg-success/5 p-4" data-testid="analysis-ready">
                             <p class="font-semibold">{"20题已经准备好"}</p>
-                            <p class="mt-1 text-sm text-base-content/70">{"倒计时尚未开始。点击进入训练时才启动20分钟计时。"}</p>
+                            <p class="mt-1 text-sm text-base-content/70">{"计时尚未开始。点击进入训练时开始正计时。"}</p>
                         </div>
                     }
                     <p class="text-xs text-base-content/60">
@@ -1638,38 +1634,31 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
 
 #[cfg(test)]
 mod clock_skew_tests {
-    use super::remaining_with_clock_offset;
+    use super::elapsed_with_clock_offset;
 
     #[test]
-    fn resuming_after_pause_does_not_add_minutes_from_device_clock_skew() {
-        // Server paused with 2:07 left. iPad runs 4 minutes slow.
-        let server_now = 1_000_000_f64;
-        let ipad_now = server_now - 240_000.0;
-        let server_deadline = server_now as i64 + 127_000;
-        let clock_offset = server_now - ipad_now;
+    fn server_elapsed_time_is_independent_of_device_clock_and_pauses() {
+        let server_now = 1_000_000_i64;
+        let ipad_now = server_now as f64 - 240_000.0;
+        let offset = 240_000.0;
         assert_eq!(
-            remaining_with_clock_offset(server_deadline, ipad_now, clock_offset),
+            elapsed_with_clock_offset(127_000, server_now, ipad_now, offset, false),
             127
         );
-        // One second of elapsed time must cost one second on this device.
         assert_eq!(
-            remaining_with_clock_offset(server_deadline, ipad_now + 1_000.0, clock_offset),
-            126
+            elapsed_with_clock_offset(127_000, server_now, ipad_now + 1_000.0, offset, false),
+            128
         );
-        // Without compensation the same clock would incorrectly add four minutes.
         assert_eq!(
-            remaining_with_clock_offset(server_deadline, ipad_now, 0.0),
-            367
+            elapsed_with_clock_offset(127_000, server_now, ipad_now + 60_000.0, offset, true),
+            127
         );
     }
 
     #[test]
-    fn fast_phone_clock_also_uses_server_remaining_time() {
-        let server_now = 10_000_000_f64;
-        let phone_now = server_now + 180_000.0;
-        let deadline = server_now as i64 + 127_000;
+    fn fast_device_clock_also_uses_server_elapsed_time() {
         assert_eq!(
-            remaining_with_clock_offset(deadline, phone_now, server_now - phone_now),
+            elapsed_with_clock_offset(127_000, 10_000_000, 10_180_000.0, -180_000.0, false),
             127
         );
     }

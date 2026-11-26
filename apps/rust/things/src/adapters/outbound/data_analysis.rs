@@ -252,6 +252,7 @@ pub struct RunView {
     /// not compare a device-local clock directly with deadline_at_ms.
     pub server_now_ms: i64,
     pub duration_seconds: u64,
+    pub elapsed_ms: i64,
     pub groups: Vec<PublicGroup>,
     pub answers: Vec<Option<usize>>,
     pub current_question: usize,
@@ -1688,6 +1689,9 @@ impl DataAnalysisService {
             paused_remaining_ms,
             server_now_ms: now_ms(),
             duration_seconds: QUIZ_SECONDS,
+            elapsed_ms: started_at_ms
+                .map(|start| (paused_at.unwrap_or_else(now_ms) - start - paused_total).max(0))
+                .unwrap_or(0),
             groups: groups
                 .into_iter()
                 .map(|g| PublicGroup {
@@ -1734,21 +1738,18 @@ impl DataAnalysisService {
              SET answers_json=json_set(answers_json, ?, ?)
              WHERE id=? AND status='active' AND paused_at_ms IS NULL
                AND started_at_ms IS NOT NULL
-               AND (? < started_at_ms + ? + paused_total_ms)
                AND ((controller_token IS NULL AND ? IS NULL) OR controller_token=?)",
         )
         .bind(format!("$[{}]", number - 1))
         .bind(choice as i64)
         .bind(id)
-        .bind(now_ms())
-        .bind(QUIZ_SECONDS as i64 * 1000)
         .bind(token)
         .bind(token)
         .execute(&self.pool)
         .await
         .map_err(as_error)?;
         if updated.rows_affected() == 0 {
-            return Err("训练已暂停、超时或控制权已移交".into());
+            return Err("训练已暂停或控制权已移交".into());
         }
         Ok(())
     }
@@ -1852,9 +1853,7 @@ impl DataAnalysisService {
         let row=sqlx::query("SELECT status,started_at_ms,paused_at_ms,paused_total_ms FROM data_analysis_runs WHERE id=?")
             .bind(id).fetch_optional(&self.pool).await.map_err(as_error)?.ok_or("训练不存在")?;
         let status: String = row.try_get("status").map_err(as_error)?;
-        let started: Option<i64> = row.try_get("started_at_ms").map_err(as_error)?;
         let paused_at: Option<i64> = row.try_get("paused_at_ms").map_err(as_error)?;
-        let paused_total: i64 = row.try_get("paused_total_ms").map_err(as_error)?;
         if status != "active" {
             return Err("只有进行中的训练可以暂停".into());
         }
@@ -1864,9 +1863,6 @@ impl DataAnalysisService {
                 .bind((now-paused_at).max(0)).bind(id).bind(paused_at).bind(token).bind(token)
                 .execute(&self.pool).await.map_err(as_error)?
         } else {
-            if started.is_none_or(|ms| now >= ms + QUIZ_SECONDS as i64 * 1000 + paused_total) {
-                return Err("训练计时已结束，不能暂停".into());
-            }
             sqlx::query("UPDATE data_analysis_runs SET paused_at_ms=? WHERE id=? AND status='active' AND paused_at_ms IS NULL AND ((controller_token IS NULL AND ? IS NULL) OR controller_token=?)")
                 .bind(now).bind(id).bind(token).bind(token).execute(&self.pool).await.map_err(as_error)?
         };

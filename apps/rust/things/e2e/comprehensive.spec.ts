@@ -751,7 +751,7 @@ test("iPad comprehensive 20-question flow with answer save and submit", async ({
   await expect(page.getByTestId("training-mode-logic-judgment")).toBeVisible();
   await page.getByTestId("training-mode-comprehensive").click();
   await expect(page.getByTestId("analysis-setup")).toBeVisible();
-  await expect(page.getByTestId("analysis-setup")).toContainText("20分钟");
+  await expect(page.getByTestId("analysis-setup")).toContainText("正计时");
   await expect(page.getByTestId("analysis-setup")).toContainText("mock-compatible-model");
   await expect(page.getByTestId("analysis-start")).toBeEnabled();
   await expect(page.getByTestId("analysis-skill-options")).toHaveCount(0);
@@ -774,7 +774,7 @@ test("iPad comprehensive 20-question flow with answer save and submit", async ({
     const rect=el.getBoundingClientRect();
     return Math.max(Math.abs(rect.top),Math.abs(rect.left),Math.abs(rect.right-window.innerWidth),Math.abs(rect.bottom-window.innerHeight));
   })).toBeLessThanOrEqual(1);
-  await expect(page.getByTestId("analysis-clock")).toContainText("19:");
+  await expect(page.getByTestId("analysis-clock")).toContainText("00:");
   await page.getByTestId("analysis-clock").click();
   await expect(page.getByTestId("analysis-paused")).toBeVisible();
   await expect(page.getByTestId("analysis-run")).toBeVisible();
@@ -1185,7 +1185,7 @@ test("iPad pause at 02:07 resumes at 02:07 even when Safari clock is four minute
       id:"skew-run",status:"active",started_at_ms:serverNow-1_073_000,
       paused_remaining_ms:paused?127_000:null,
       deadline_at_ms:paused?null:Date.now()+127_000,
-      server_now_ms:Date.now(),
+      server_now_ms:Date.now(),elapsed_ms:127000,
       duration_seconds:1200,current_question:0,groups,answers,
     });
     if(path.endsWith("/status")) {

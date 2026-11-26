@@ -202,6 +202,7 @@ pub struct RunView {
     pub paused_remaining_ms: Option<i64>,
     pub server_now_ms: i64,
     pub duration_seconds: u64,
+    pub elapsed_ms: i64,
     pub questions: Vec<PublicQuestion>,
     pub answers: Vec<Option<usize>>,
 }
@@ -271,6 +272,7 @@ struct SavedRun {
     started: Option<i64>,
     deadline: Option<i64>,
     paused_at: Option<i64>,
+    paused_total: i64,
 }
 impl SavedRun {
     fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, String> {
@@ -296,6 +298,7 @@ impl SavedRun {
             started: row.try_get("started_at_ms").map_err(error)?,
             deadline: row.try_get("deadline_at_ms").map_err(error)?,
             paused_at: row.try_get("paused_at_ms").map_err(error)?,
+            paused_total: row.try_get("paused_total_ms").map_err(error)?,
         })
     }
     fn view(self, id: &str) -> RunView {
@@ -314,6 +317,12 @@ impl SavedRun {
                 .map(|(paused, deadline)| (deadline - paused).max(0)),
             server_now_ms: now_ms(),
             duration_seconds: QUIZ_SECONDS,
+            elapsed_ms: self
+                .started
+                .map(|start| {
+                    (self.paused_at.unwrap_or_else(now_ms) - start - self.paused_total).max(0)
+                })
+                .unwrap_or(0),
             questions: self
                 .questions
                 .into_iter()
@@ -637,18 +646,7 @@ impl QuantitativeRelationsService {
             .ok_or(NOT_FOUND)?;
         SavedRun::from_row(&row)
     }
-    async fn expire(&self, id: &str) -> Result<(), String> {
-        let run = self.fetch(id).await?;
-        if run.status == "active"
-            && run.paused_at.is_none()
-            && run.deadline.is_some_and(|d| d <= now_ms())
-        {
-            self.submit(id).await?;
-        }
-        Ok(())
-    }
     pub async fn run(&self, id: &str) -> Result<RunView, String> {
-        self.expire(id).await?;
         Ok(self.fetch(id).await?.view(id))
     }
     pub async fn start(&self, id: &str) -> Result<RunView, String> {
@@ -689,9 +687,6 @@ impl QuantitativeRelationsService {
                 .bind(extra).bind(id).bind(paused)
                 .execute(&mut *tx).await.map_err(error)?;
         } else {
-            if now >= deadline {
-                return Err("训练计时已结束，不能暂停".into());
-            }
             sqlx::query("UPDATE quantitative_relations_runs SET paused_at_ms=? WHERE id=? AND status='active' AND paused_at_ms IS NULL")
                 .bind(now).bind(id).execute(&mut *tx).await.map_err(error)?;
         }
@@ -703,7 +698,6 @@ impl QuantitativeRelationsService {
         if question >= QUIZ_QUESTIONS || choice >= 4 {
             return Err(INVALID.into());
         }
-        self.expire(id).await?;
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -716,15 +710,12 @@ impl QuantitativeRelationsService {
             .map_err(error)?
             .ok_or(NOT_FOUND)?;
         let mut run = SavedRun::from_row(&row)?;
-        if run.status != "active"
-            || run.paused_at.is_some()
-            || run.deadline.is_none_or(|d| d <= now_ms())
-        {
+        if run.status != "active" || run.paused_at.is_some() {
             return Err(INVALID.into());
         }
         run.answers[question] = Some(choice);
-        let updated=sqlx::query("UPDATE quantitative_relations_runs SET answers_json=? WHERE id=? AND status='active' AND paused_at_ms IS NULL AND deadline_at_ms>?")
-            .bind(serde_json::to_string(&run.answers).map_err(error)?).bind(id).bind(now_ms()).execute(&mut *tx).await.map_err(error)?;
+        let updated=sqlx::query("UPDATE quantitative_relations_runs SET answers_json=? WHERE id=? AND status='active' AND paused_at_ms IS NULL")
+            .bind(serde_json::to_string(&run.answers).map_err(error)?).bind(id).execute(&mut *tx).await.map_err(error)?;
         if updated.rows_affected() != 1 {
             return Err(INVALID.into());
         }
@@ -751,11 +742,7 @@ impl QuantitativeRelationsService {
                 sqlx::query("INSERT INTO quantitative_relations_results(run_id,question_no,card_id,was_answered,is_correct) VALUES(?,?,?,?,?)")
                     .bind(id).bind(index as i64).bind(&q.card.id).bind(chosen.is_some()).bind(*chosen==Some(q.generated.correct_index)).execute(&mut *tx).await.map_err(error)?;
             }
-            let ended = if run.paused_at.is_some() {
-                now_ms()
-            } else {
-                run.deadline.map(|d| d.min(now_ms())).unwrap_or_else(now_ms)
-            };
+            let ended = run.paused_at.unwrap_or_else(now_ms);
             sqlx::query("UPDATE quantitative_relations_runs SET status='submitted',ended_at_ms=? WHERE id=? AND status='active'").bind(ended).bind(id).execute(&mut *tx).await.map_err(error)?;
         }
         let result = run.grade(id);
@@ -763,7 +750,6 @@ impl QuantitativeRelationsService {
         self.current_cards(result).await
     }
     pub async fn result(&self, id: &str) -> Result<RunResult, String> {
-        self.expire(id).await?;
         let run = self.fetch(id).await?;
         if run.status != "submitted" {
             return Err(INVALID.into());
@@ -811,21 +797,7 @@ impl QuantitativeRelationsService {
         tx.commit().await.map_err(error)?;
         Ok(id)
     }
-    async fn expire_all(&self) -> Result<(), String> {
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM quantitative_relations_runs WHERE status='active' AND paused_at_ms IS NULL AND deadline_at_ms<=?",
-        )
-        .bind(now_ms())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(error)?;
-        for id in ids {
-            self.submit(&id).await?;
-        }
-        Ok(())
-    }
     pub async fn unfinished(&self) -> Result<Vec<RunView>, String> {
-        self.expire_all().await?;
         let rows=sqlx::query("SELECT * FROM quantitative_relations_runs WHERE status!='submitted' ORDER BY created_at_ms DESC,id DESC LIMIT 100").fetch_all(&self.pool).await.map_err(error)?;
         rows.iter()
             .map(|row| {
@@ -835,7 +807,6 @@ impl QuantitativeRelationsService {
             .collect()
     }
     pub async fn history(&self) -> Result<Vec<HistoryEntry>, String> {
-        self.expire_all().await?;
         let rows=sqlx::query("SELECT run.id,run.started_at_ms,run.ended_at_ms,run.paused_total_ms,SUM(r.is_correct) AS correct,SUM(r.was_answered) AS answered FROM quantitative_relations_runs run JOIN quantitative_relations_results r ON r.run_id=run.id WHERE run.status='submitted' GROUP BY run.id ORDER BY run.ended_at_ms DESC,run.id DESC LIMIT 100").fetch_all(&self.pool).await.map_err(error)?;
         rows.into_iter()
             .map(|r| {
@@ -856,7 +827,6 @@ impl QuantitativeRelationsService {
             .collect()
     }
     pub async fn card_performance(&self) -> Result<Vec<CardPerformance>, String> {
-        self.expire_all().await?;
         let candidates = self.candidates().await?;
         let mut result: Vec<_> = candidates
             .into_iter()

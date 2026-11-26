@@ -40,7 +40,7 @@ test("logic judgment persists answers, recovers deadline and reviews exact-paper
   await page.getByTestId('logic-resume').click();
   await expect(page.getByTestId('logic-run').getByTestId('question-detail-layout')).toBeVisible();
   await expect(page.getByTestId('training-workspace-header')).toBeVisible();
-  await expect(page.getByTestId('logic-clock')).toHaveText('10:00');
+  await expect(page.getByTestId('logic-clock')).toHaveText(/^00:0[0-9]$/);
   await expect(page.getByText('仅交卷后可见的解析')).toHaveCount(0);
   await page.getByTestId('logic-choice').first().click();
   await expect(page.getByTestId('logic-choice').first()).toHaveClass(/btn-primary/);
@@ -97,7 +97,7 @@ async function logicFixture(page: import('@playwright/test').Page, subject: 'log
   const trainingMode = subject === 'quant' ? 'quantitative' : 'logic-judgment';
   const durationSeconds = subject === 'quant' ? 900 : 600;
   const state = {
-    run: {id:'logic-boundary',status:'active',deadline_at_ms:now+durationSeconds*1000 as number|null,paused_remaining_ms:null as number|null,server_now_ms:now,duration_seconds:durationSeconds,
+    run: {id:'logic-boundary',status:'active',deadline_at_ms:now+durationSeconds*1000 as number|null,paused_remaining_ms:null as number|null,server_now_ms:now,elapsed_ms:0,duration_seconds:durationSeconds,
       questions:Array.from({length:10},(_,i)=>({question:`单题 ${i+1}`,options:['甲','乙','丙','丁']})),answers:Array<number|null>(10).fill(null)},
     job: null as string|null, ready:false, polls:0, prepared:0, submitted:0,
     available:true, started:0, eligible:24, configured:true,
@@ -183,7 +183,7 @@ test("logic judgment typesets KaTeX in stems, choices, review and source cards",
   await expect(review.getByTestId('logic-explanation').locator('.katex').first()).toBeVisible();
 });
 
-test("deadline waits for the in-flight answer before automatically submitting once", async ({ page }) => {
+test("passing the former deadline keeps the answer and waits for manual submission", async ({ page }) => {
   await page.clock.install();
   const {state,open}=await logicFixture(page);
   state.run.deadline_at_ms=state.run.server_now_ms+3000;
@@ -195,9 +195,12 @@ test("deadline waits for the in-flight answer before automatically submitting on
   await page.getByTestId('logic-choice').first().click();
   await saving;
   await page.clock.fastForward(4000);
-  await expect(page.getByTestId('logic-clock')).toHaveText('00:00');
+  await expect(page.getByTestId('logic-clock')).toHaveText('00:04');
   await expect(page.getByTestId('logic-choice').first()).toBeDisabled();
+  expect(state.submitted).toBe(0);
   release();
+  await expect(page.getByTestId('logic-choice').first()).toBeEnabled();
+  await page.getByTestId('logic-submit').click();
   await expect(page.getByTestId('logic-result')).toBeVisible();
   expect(state.submitted).toBe(1);
   expect(state.run.answers[0]).toBe(0);
@@ -253,6 +256,7 @@ test("failed answer stays unselected and can be retried without losing the paper
 test("server clock compensates a slow device and pause survives exit and resume", async ({ page }) => {
   const {state,open}=await logicFixture(page);
   state.run.deadline_at_ms=state.run.server_now_ms+127000;
+  state.run.elapsed_ms=127000;
   await page.clock.setFixedTime(new Date(state.run.server_now_ms-240000));
   await open();
   await page.getByTestId('logic-resume').click();

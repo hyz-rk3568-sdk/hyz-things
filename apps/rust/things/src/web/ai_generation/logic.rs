@@ -150,9 +150,9 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
     };
     let seconds: u64 = if props.quantitative { 900 } else { 600 };
     let subtitle: &'static str = if props.quantitative {
-        "经济利润、工程、行程、溶液、最值、排列组合、概率与周期 · 10题/15分钟 · 支持暂停"
+        "经济利润、工程、行程、溶液、最值、排列组合、概率与周期 · 10题 · 正计时 · 支持暂停"
     } else {
-        "形式推理 · 10题/10分钟 · 支持暂停"
+        "形式推理 · 10题 · 正计时 · 支持暂停"
     };
     let pool_description: &'static str = if props.quantitative {
         "按已同步的数量关系方法卡自动选择10张不同有效卡，覆盖经济利润至周期；不出共享材料题组。"
@@ -273,7 +273,6 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
     let reload = use_state(|| 0u32);
     let clock = use_state(Date::now);
     let offset = use_state(|| 0f64);
-    let expiry_attempted_run = use_mut_ref(|| None::<String>);
     // Match data-analysis: hydrate Markdown math when the visible question,
     // submitted review, or Flashcard detail is mounted/changed.
     {
@@ -658,43 +657,17 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
             });
         })
     };
-    let remaining = run
+    let elapsed = run
         .as_ref()
         .map(|active| {
-            active
-                .paused_remaining_ms
-                .map(|ms| (ms.max(0) as u64).div_ceil(1000))
-                .or_else(|| {
-                    active.deadline_at_ms.map(|deadline| {
-                        ((deadline as f64 - (*clock + *offset)).max(0.0) / 1000.0).ceil() as u64
-                    })
-                })
-                .unwrap_or(0)
+            let extra = if active.paused_remaining_ms.is_some() {
+                0.0
+            } else {
+                (*clock + *offset - active.server_now_ms as f64).max(0.0)
+            };
+            ((active.elapsed_ms.max(0) as f64 + extra) / 1000.0).floor() as u64
         })
         .unwrap_or(0);
-    {
-        let action = action.clone();
-        let expiry_attempted_run = expiry_attempted_run.clone();
-        use_effect_with(
-            (
-                run.as_ref().map(|r| r.id.clone()),
-                remaining == 0
-                    && run
-                        .as_ref()
-                        .is_some_and(|r| r.paused_remaining_ms.is_none()),
-                *busy,
-            ),
-            move |(id, expired, busy)| {
-                if let Some(id) = id {
-                    if *expired && !*busy && expiry_attempted_run.borrow().as_ref() != Some(id) {
-                        *expiry_attempted_run.borrow_mut() = Some(id.clone());
-                        action.emit(LogicAction::Submit);
-                    }
-                }
-                || ()
-            },
-        );
-    }
 
     let invoke = |command: LogicAction| {
         let action = action.clone();
@@ -732,7 +705,7 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                 actions={html! {
                     <div class="ml-auto flex w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:w-auto">
                         <TrainingStatusBar prefix={format!("{prefix}")} counts={active_status} mode={TrainingStatusMode::Active}/>
-                        <button type="button" role="timer" class={if remaining<=60 {"btn btn-ghost font-mono text-xl text-error"} else {"btn btn-ghost font-mono text-xl"}} data-testid={format!("{prefix}-clock")} title={if paused {"点击继续计时"} else {"点击暂停计时"}} disabled={*busy || (remaining==0 && !paused)} onclick={invoke(LogicAction::Pause)}>{format!("{:02}:{:02}",remaining/60,remaining%60)}</button>
+                        <button type="button" role="timer" class="btn btn-ghost font-mono text-xl" data-testid={format!("{prefix}-clock")} title={if paused {"点击继续计时"} else {"点击暂停计时"}} disabled={*busy} onclick={invoke(LogicAction::Pause)}>{format!("{:02}:{:02}",elapsed/60,elapsed%60)}</button>
                         <button class="btn btn-sm btn-error btn-outline" data-testid={format!("{prefix}-submit")} disabled={*busy || paused} onclick={invoke(LogicAction::Submit)}>{"交卷"}</button>
                     </div>
                 }}
@@ -742,8 +715,8 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                         <div class="flex h-full items-center justify-center overflow-y-auto p-4" data-testid={format!("{prefix}-paused")}>
                             <div class="w-full max-w-md rounded-box bg-base-100 p-6 text-center sm:p-8">
                                 <h2 class="text-2xl font-bold">{"训练已暂停"}</h2>
-                                <p class="mt-3 text-sm text-base-content/60">{"题目已隐藏，暂停期间不能答题。刷新或退出后剩余时间保持不变。"}</p>
-                                <p class="my-6 font-mono text-3xl">{format!("{:02}:{:02}",remaining/60,remaining%60)}</p>
+                                <p class="mt-3 text-sm text-base-content/60">{"题目已隐藏，暂停期间不能答题。刷新或退出后已用时间保持不变。"}</p>
+                                <p class="my-6 font-mono text-3xl">{format!("{:02}:{:02}",elapsed/60,elapsed%60)}</p>
                                 <div class="flex flex-wrap justify-center gap-3">
                                     <button class="btn btn-outline" disabled={*busy} onclick={invoke(LogicAction::PauseAndExit)}>{"← 退出训练"}</button>
                                     <button class="btn btn-primary" data-testid={format!("{prefix}-continue")} disabled={*busy} onclick={invoke(LogicAction::Pause)}>{"继续计时"}</button>
@@ -764,7 +737,7 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                                         let selected = active.answers[index] == Some(choice);
                                         html! {
                                             <button class={classes!("btn", "h-auto", "min-h-14", "justify-start", "whitespace-normal", "py-3", "text-left", if selected { "btn-primary" } else { "btn-outline" })}
-                                                data-testid={format!("{prefix}-choice")} aria-pressed={selected.to_string()} disabled={*busy || remaining == 0}
+                                                data-testid={format!("{prefix}-choice")} aria-pressed={selected.to_string()} disabled={*busy}
                                                 onclick={invoke(LogicAction::Answer(index, choice))}>
                                                 <span class="mr-2 shrink-0">{format!("{} ·", (b'A' + choice as u8) as char)}</span>
                                                 <span class="study-markdown min-w-0">{render_markdown(text, "")}</span>
@@ -1028,7 +1001,7 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
     let answered: i64 = statistics.iter().map(|s| s.answered_count as i64).sum();
     let correct: i64 = statistics.iter().map(|s| s.correct_count as i64).sum();
     html! {
-        <TrainingSetupLayout test_id={format!("{prefix}-setup")} summary={format!("10题 · {}分钟",seconds/60)} detail="试卷准备完成后再进入答题"
+        <TrainingSetupLayout test_id={format!("{prefix}-setup")} summary="10题 · 正计时" detail="试卷准备完成后再进入答题"
             activity={(*activity_job).as_ref().map(|id| html! {
                 <GenerationActivity module={if props.quantitative {"quantitative-relations"} else {"logic-judgment"}} job_id={id.clone()} test_prefix={prefix}/>
             })}
@@ -1049,14 +1022,14 @@ pub(crate) fn logic_judgment_training(props: &LogicJudgmentProps) -> Html {
                     if !unfinished.is_empty() {
                         <div class="space-y-3 rounded-box border border-primary/30 bg-primary/5 p-4" data-testid={format!("{prefix}-unfinished")}>
                             <h3 class="font-semibold">{format!("未完成的{subject}训练")}</h3>
-                            <p class="text-xs text-base-content/60">{"答案和剩余时间保存在设备，暂停后可以随时回来继续。"}</p>
+                            <p class="text-xs text-base-content/60">{"答案和已用时间保存在设备，暂停后可以随时回来继续。"}</p>
                             {for unfinished.iter().map(|r| {
                                 let name=if r.status=="prepared" {"尚未开始"} else if r.paused_remaining_ms.is_some() {"已暂停"} else {"进行中"};
                                 html! {
                                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-box bg-base-100 p-3" key={r.id.clone()}>
                                         <div>
                                             <div class="font-semibold text-sm">{format!("{} · 已作答 {}/10 题",name,r.answers.iter().flatten().count())}</div>
-                                            <p class="text-xs text-base-content/60">{if let Some(ms)=r.paused_remaining_ms {format!("剩余 {:02}:{:02}",ms.max(0)/60000,(ms.max(0)/1000)%60)} else {"服务器保存答题进度".into()}}</p>
+                                            <p class="text-xs text-base-content/60">{if r.paused_remaining_ms.is_some() {format!("已用 {:02}:{:02}",r.elapsed_ms.max(0)/60000,(r.elapsed_ms.max(0)/1000)%60)} else {"服务器保存答题进度".into()}}</p>
                                         </div>
                                         <button class="btn btn-primary btn-sm" data-testid={format!("{prefix}-resume")} disabled={*busy} onclick={invoke(LogicAction::Open(r.id.clone()))}>{if r.status=="prepared" {"开始训练"} else {"继续训练"}}</button>
                                     </div>

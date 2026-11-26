@@ -68,6 +68,8 @@ pub(crate) struct AnalysisRun {
     #[serde(default)]
     pub server_now_ms: Option<i64>,
     pub duration_seconds: u64,
+    #[serde(default)]
+    pub elapsed_ms: i64,
     pub groups: Vec<ViewGroup>,
     pub answers: Vec<Option<usize>>,
     #[serde(default)]
@@ -84,7 +86,6 @@ pub(crate) struct UnfinishedRun {
     pub status: String,
     pub answered: usize,
     pub current_question: usize,
-    pub deadline_at_ms: Option<i64>,
     pub paused_remaining_ms: Option<i64>,
 }
 #[derive(Serialize)]
