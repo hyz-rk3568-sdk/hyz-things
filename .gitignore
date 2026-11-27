@@ -10,7 +10,9 @@ apps/rust/**/node_modules/
 apps/rust/**/playwright-report/
 apps/rust/**/test-results/
 apps/rust/things/frontend/ts-dist/
+apps/rust/things/frontend/watch-dist/
 apps/rust/things/frontend/router.css
+apps/rust/things/frontend/watch-theme.css
 apps/flutter/**/.dart_tool/
 apps/flutter/**/build/
 target/

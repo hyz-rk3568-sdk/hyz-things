@@ -42,7 +42,7 @@ def source_files(relative: Path, excluded: frozenset[Path] = frozenset()):
         directories[:] = sorted(
             name for name in directories
             if name not in {
-                "target", "node_modules", "ts-dist", "playwright-report", "test-results", "__pycache__", ".git",
+                "target", "node_modules", "ts-dist", "watch-dist", "playwright-report", "test-results", "__pycache__", ".git",
             } and (directory / name).relative_to(WORKSPACE) not in excluded
         )
         for name in directories:
@@ -50,7 +50,7 @@ def source_files(relative: Path, excluded: frozenset[Path] = frozenset()):
                 raise ValueError(f"unsupported frontend input directory symlink: {directory / name}")
         for name in names:
             path = directory / name
-            if path != WORKSPACE / PACKAGE / "frontend/router.css":
+            if path not in {WORKSPACE / PACKAGE / "frontend/router.css", WORKSPACE / PACKAGE / "frontend/watch-theme.css"}:
                 yield path.relative_to(WORKSPACE)
 
 

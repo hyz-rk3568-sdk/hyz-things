@@ -179,7 +179,44 @@ if [[ "${0##*/}" == make || "${1:-}" == fmt ]]; then exit 1; fi
                 selected = set(result.stdout.splitlines())
                 self.assertIn("e2e/ai-practice-actions.spec.ts", selected)
                 self.assertIn("e2e/ai-practice-storage.spec.ts", selected)
+                self.assertIn("e2e/ai-practice-composer.spec.ts", selected)
+                self.assertIn("e2e/ai-practice-flashcard.spec.ts", selected)
+                self.assertNotIn("e2e/related-method-card.spec.ts", selected)
                 self.assertIn("e2e/question-bank.spec.ts", selected)
+
+    def test_watch_frontend_changes_select_watch_e2e(self):
+        script = ROOT / "apps/rust/things/tools/select-related-e2e.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            git = Path(directory) / "git"
+            git.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_CHANGED"\n')
+            git.chmod(0o755)
+            for changed in ("apps/rust/things/frontend/watch/src/index.tsx",
+                            "apps/rust/things/frontend/watch/watch.css",
+                            "apps/rust/things/src/adapters/inbound/http/watch.rs"):
+                env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}",
+                           GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="main", TEST_CHANGED=changed)
+                result = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["e2e/watch.spec.ts"])
+
+    def test_shared_watch_build_inputs_select_watch_e2e(self):
+        script = ROOT / "apps/rust/things/tools/select-related-e2e.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            git = Path(directory) / "git"
+            git.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_CHANGED"\n')
+            git.chmod(0o755)
+            for changed in ("apps/rust/things/Trunk.toml", "apps/rust/things/package.json",
+                            "apps/rust/things/frontend/index.html", "apps/rust/things/frontend/app.css"):
+                env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}",
+                           GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="main", TEST_CHANGED=changed)
+                result = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("e2e/watch.spec.ts", result.stdout.splitlines())
+
+    def test_registered_e2e_suites_match_existing_specs(self):
+        script = ROOT / "apps/rust/things/tools/check-e2e-suites.py"
+        result = subprocess.run(["python3", str(script)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_verified_cache_hit_skips_dependency_target_and_bundle_build(self):
         steps = named_blocks(self.jobs["frontend"], r"^      - name: ([^\n]+)\n")

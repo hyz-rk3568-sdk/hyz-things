@@ -744,29 +744,12 @@ fn app_with_assets(
         .route("/watch", get(watch::entry))
         .route("/watch/style.css", get(watch::style))
         .route("/watch/katex.css", get(watch::katex_style))
-        .route("/watch/katex.js", get(watch::katex_script))
-        .route("/watch/math.js", get(watch::math_script))
-        .route("/watch/ai.js", get(watch::ai_script))
-        .route("/watch/question-ai.js", get(watch::question_ai_script))
         .route("/watch/fonts/{font}", get(watch::font))
         .route("/watch/{module}", get(watch::module))
         .route("/watch/{module}/{view}", get(watch::list))
         .route("/watch/{module}/question/{id}", get(watch::question))
-        .route(
-            "/watch/{module}/question/{id}/ai/events",
-            get(watch::question_ai_events),
-        )
-        .route(
-            "/watch/{module}/question/{id}/ai/state",
-            get(watch::question_ai_state),
-        )
         .route("/watch/{module}/record/{id}", get(watch::record))
         .route("/watch/{module}/item/{id}/{index}", get(watch::ai_item))
-        .route(
-            "/watch/{module}/item/{id}/{index}/events",
-            get(watch::ai_events),
-        )
-        .route("/watch/login", on(MethodFilter::POST, watch::login))
         .route(
             "/api/v1/question-bank/data-version",
             on(MethodFilter::GET, question_bank::data_version),
@@ -3296,7 +3279,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
             "no-referrer"
         }),
     );
-    headers.insert("content-security-policy", HeaderValue::from_static(if watch_path { "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'" } else { CSP }));
+    headers.insert("content-security-policy", HeaderValue::from_static(if watch_path { "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'" } else { CSP }));
     headers.insert(
         "permissions-policy",
         // 摄像头对讲（全双工）需要浏览器麦克风：`microphone` 仅对本源开放，

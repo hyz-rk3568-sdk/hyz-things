@@ -19,10 +19,13 @@ emit_selected() {
   local -a selected=("$@")
   local file
   if printf '%s\n' "$changed" | grep -qE 'apps/rust/things/(src/.*(ai_practice|ai_generation|question_collection_row|related_method_card|question_bank/ai_reply|flashcard_source)|e2e/(ai-practice|related-method-card))'; then
-    selected+=(e2e/ai-practice-actions.spec.ts e2e/ai-practice-storage.spec.ts e2e/related-method-card.spec.ts)
+    selected+=(e2e/ai-practice-actions.spec.ts e2e/ai-practice-storage.spec.ts e2e/ai-practice-composer.spec.ts e2e/ai-practice-flashcard.spec.ts)
   fi
   if printf '%s\n' "$changed" | grep -qE 'apps/rust/things/src/web/(components/question_collection_row|question_bank/(setup|practice))\.rs'; then
     selected+=(e2e/question-bank-history.spec.ts e2e/question-bank-performance.spec.ts e2e/question-bank-resume.spec.ts e2e/question-bank-theme.spec.ts)
+  fi
+  if printf '%s\n' "$changed" | grep -qE '^apps/rust/things/(frontend/(watch/|index\.html|app\.css)|Trunk\.toml|package(-lock)?\.json|Cargo\.(toml|lock)|src/adapters/inbound/http/(watch|question_bank|ai_practice|mod)\.rs|src/adapters/outbound/(question_bank|ai_practice)|src/application/(question_bank|ai_practice)|src/domain/(question_bank|ai_practice)\.rs|e2e/watch\.spec\.ts)'; then
+    selected+=(e2e/watch.spec.ts)
   fi
   while IFS= read -r file; do
     [[ "$file" == apps/rust/things/e2e/*.spec.ts ]] || continue
@@ -30,6 +33,11 @@ emit_selected() {
   done <<< "$changed"
   printf '%s\n' "${selected[@]}" | awk 'NF && !seen[$0]++'
 }
+watch_scope='^apps/rust/things/(frontend/watch/.*|src/adapters/inbound/http/watch\.rs|e2e/watch\.spec\.ts)$'
+if [[ -n "$changed" && -z "$(printf '%s\n' "$changed" | grep -vE "$watch_scope" || true)" ]]; then
+  emit_selected e2e/watch.spec.ts
+  exit 0
+fi
 # Scope this PR to the 申论 E2E. Shared code still goes through Rust CI.
 # When unrelated paths are present, the existing wider selection is retained.
 shenlun_scope='^((apps/rust/things/e2e/shenlun\.spec\.ts)|(apps/rust/things/e2e/helpers/shenlun\.ts)|(apps/rust/things/src/web/question_bank/(shenlun|ocr_panel|source_answer_panel|ai_composer|ai_review|ai_review_api|ai_review_recovery|ai_review_stream|ai_review_timeline|mod)\.rs)|(apps/rust/things/src/web/pages/(mod|training|scratchpad|material_scroll|question_navigation|training_setup|training_split_workspace|practice_status)\.rs)|(apps/rust/things/src/domain/question_bank\.rs)|(apps/rust/things/src/adapters/inbound/http/(mod|question_bank|shenlun)\.rs)|(apps/rust/things/src/adapters/outbound/(question_bank|shenlun)[^/]*\.rs)|(apps/rust/things/src/main\.rs)|(apps/rust/things/src/application/question_bank/(mod|shenlun|shenlun_grading|practice)\.rs)|(.agents/skills/hyz-shenlun/(SKILL\.md|references/scoring\.md))|(docs/plan/2026-11-13-shenlun-grading-specialized-training-plan\.md)|(apps/rust/things/tools/select-related-e2e\.sh))$'

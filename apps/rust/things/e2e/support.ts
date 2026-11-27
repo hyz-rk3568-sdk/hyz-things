@@ -1,5 +1,5 @@
-// expected-tests: 182
-// expected-runnable-tests: 181
+// expected-tests: 184
+// expected-runnable-tests: 183
 import type { Page } from "@playwright/test";
 
 export async function installCountdownVideoPipMock(page: Page) {

@@ -64,6 +64,8 @@ pre { max-width: 100%; overflow: auto; }
   -webkit-overflow-scrolling: touch;
 }
 .watch-math-raw { font-family: ui-monospace, monospace; }
+/* Anchor hidden MathML inside horizontally scrolling tables. */
+.katex { position: relative; }
 .katex-display {
   max-width: 100%;
   overflow-x: auto;
@@ -235,7 +237,6 @@ pre { max-width: 100%; overflow: auto; }
 }
 .watch-ai-actions #watch-ai-delete:disabled { opacity: .5; }
 .watch-ai-status { min-height: 1em; margin: .25rem 0 0; font-size: .8rem; color: #666; }
-@media (prefers-color-scheme: dark) {
   :root { background: #282a36; color: #f8f8f2; }
   nav a, .watch-fold, .watch-table th, .watch-table td { border-color: #555; }
   a, h2, .watch-fold > summary { color: #bd93f9; }
@@ -259,4 +260,21 @@ pre { max-width: 100%; overflow: auto; }
   .watch-ai-actions #watch-ai-delete { background: #24252f; color: #ff9a9a; }
   .watch-ai-status { color: #b8b8c8; }
   .watch-ai-cursor { background: #bd93f9; }
-}
+
+
+/* Watch layout uses the same daisyUI theme tokens as the portal. */
+html { min-width: 0; background: var(--color-base-300, #282a36); color: var(--color-base-content, #f8f8f2); }
+body { min-width: 0; min-height: 100vh; background: var(--color-base-300, #282a36); color: var(--color-base-content, #f8f8f2); }
+main { padding: .75rem; }
+h1 { font-size: 1.2rem; line-height: 1.25; margin: .5rem 0; }
+h2, a { color: var(--color-primary, #ff79c6); }
+nav { display: grid; gap: .5rem; margin: .7rem 0; }
+nav a { display: block; padding: .7rem; background: var(--color-base-100, #282a36); border: 1px solid #555866; border-radius: .75rem; font-weight: 600; }
+.watch-fold, .watch-options li { background: var(--color-base-100, #282a36); border-radius: .7rem; }
+.watch-fold > summary { background: var(--color-base-200, #21222c); color: var(--color-primary, #ff79c6); border-radius: .7rem; padding: .7rem; }
+.watch-fold:not([open]) > summary { border-radius: .7rem; }
+form:not(.watch-ai-composer) { display: grid; gap: .6rem; margin-top: .75rem; padding: .75rem; border: 1px solid #555866; border-radius: .75rem; background: var(--color-base-100, #282a36); }
+form:not(.watch-ai-composer) label { display: grid; gap: .4rem; }
+form:not(.watch-ai-composer) input:not([type=hidden]) { width: 100%; min-width: 0; }
+.watch-ai-actions button { min-height: 2.5rem; background: var(--color-primary, #ff79c6); color: var(--color-primary-content, #282a36); }
+:focus-visible { outline: 2px solid var(--color-primary, #ff79c6); outline-offset: 2px; }

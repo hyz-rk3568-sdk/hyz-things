@@ -24,10 +24,8 @@ native = [
   "dep:uuid",
   "dep:getrandom",
   "dep:libc",
-  "dep:latex2mathml",
   "dep:mime_guess",
   "dep:rcgen",
-  "dep:pulldown-cmark",
   "dep:serde_json",
   "dep:serde_yaml",
   "dep:sha1",
@@ -70,7 +68,6 @@ axum = { version = "0.8", optional = true }
 chrono = { version = "0.4", features = ["clock"], optional = true }
 futures-util = { version = "0.3", optional = true }
 getrandom = { version = "0.3", optional = true }
-latex2mathml = { version = "0.2.3", optional = true }
 libc = { version = "0.2", optional = true }
 mime_guess = { version = "2", optional = true }
 pulldown-cmark = { version = "0.13.1", default-features = false, features = ["html"], optional = true }

@@ -215,7 +215,7 @@ class FrontendBundleTests(unittest.TestCase):
         self.run_script()
         calls = self.build_calls()
         os.utime(self.source, ns=(1_700_000_000_000_000_000,) * 2)
-        for path in [self.frontend / "router.css", self.package / "target/cache",
+        for path in [self.frontend / "router.css", self.frontend / "watch-theme.css", self.package / "target/cache",
                      self.package / "node_modules/cache", self.package / "test-results/result",
                      self.package / "playwright-report/report", self.package / "tools/__pycache__/cache.pyc"]:
             path.parent.mkdir(parents=True, exist_ok=True)

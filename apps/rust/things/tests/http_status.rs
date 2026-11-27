@@ -1040,7 +1040,7 @@ async fn logic_judgment_authorization_typed_mutations_and_exact_routes() {
 }
 
 #[tokio::test]
-async fn watch_entry_shows_a_login_page_without_javascript() {
+async fn watch_entry_serves_the_react_application() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let control: Arc<dyn PortalControlHandler> = Arc::new(FakeControl::default());
@@ -1054,12 +1054,15 @@ async fn watch_entry_shows_a_login_page_without_javascript() {
         .unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(response.contains("手表登录"));
-    assert!(response.contains("<form"));
+    assert!(response.contains("id=\"watch-react-root\""));
+    assert!(response.contains("/watch-app.js"));
+    assert!(response.contains("data-theme=\"dracula\""));
+    assert!(response.contains("/watch-theme.css"));
     assert_eq!(
         response_header(&response, "referrer-policy").as_deref(),
         Some("same-origin")
     );
-    assert!(!response.contains("<script"));
+    assert!(response.contains("<script"));
     server.abort();
 }
 
@@ -1141,7 +1144,9 @@ async fn watch_logic_history_and_question_use_the_real_application_port() {
     let cookie = format!("hyz_admin_session={}", session.expose());
     let client = reqwest::Client::new();
     let favorites = client
-        .get(format!("{base}/favorites"))
+        .get(format!(
+            "http://{address}/api/v1/study/ai-practice/favorites"
+        ))
         .header("cookie", &cookie)
         .send()
         .await
@@ -1149,9 +1154,11 @@ async fn watch_logic_history_and_question_use_the_real_application_port() {
         .text()
         .await
         .unwrap();
-    assert!(favorites.contains("逻辑题干"));
+    assert!(favorites.contains("019a31b7-8c42-7c16-a6d1-0c1f0f34c821"));
     let history = client
-        .get(format!("{base}/history"))
+        .get(format!(
+            "http://{address}/api/v1/study/logic-judgment/history"
+        ))
         .header("cookie", &cookie)
         .send()
         .await
@@ -1162,7 +1169,9 @@ async fn watch_logic_history_and_question_use_the_real_application_port() {
     let id = "019a31b7-8c42-7c16-a6d1-0c1f0f34c821";
     assert!(history.contains(id));
     let record = client
-        .get(format!("{base}/record/{id}"))
+        .get(format!(
+            "http://{address}/api/v1/study/logic-judgment/runs/{id}/result"
+        ))
         .header("cookie", &cookie)
         .send()
         .await
@@ -1180,26 +1189,21 @@ async fn watch_logic_history_and_question_use_the_real_application_port() {
         .text()
         .await
         .unwrap();
-    for text in ["逻辑题干", "乙", "逻辑解析", "卡片正面", "卡片背面"] {
-        assert!(question.contains(text), "missing {text}");
+    assert!(question.contains("id=\"watch-react-root\""));
+    for text in [
+        "逻辑题干",
+        "乙",
+        "逻辑解析",
+        "卡片正面",
+        "卡片背面",
+        "共享练习材料",
+        "关联卡片正面",
+    ] {
+        assert!(record.contains(text), "missing {text}");
     }
-    assert!(question.contains("<strong>保存的 AI 解析</strong>"));
-    assert!(question.contains("共享练习材料"));
-    assert!(question.contains("关联卡片正面"));
-    let explanation = question
-        .find("<details class=\"watch-fold\" open><summary>原始解析</summary>")
-        .expect("open original explanation");
-    let ai = question
-        .find("<details class=\"watch-fold watch-ai\"><summary>AI 解析与追问</summary>")
-        .expect("collapsed AI review");
-    let card = question
-        .find("<details class=\"watch-fold\"><summary>卡片正面</summary>")
-        .expect("collapsed card");
-    assert!(explanation < ai && ai < card);
-    assert!(
-        question.contains("/api/v1/study/assets/%E8%B5%84%E6%96%99%E5%88%86%E6%9E%90/images/a.png")
-    );
-    assert!(question.contains("下一题"));
+    let agent = client.get(format!("http://{address}/api/v1/study/ai-practice/agent?module=logic_judgment&session_id={id}&question=0"))
+        .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(agent.contains("**保存的 AI 解析**"));
     server.abort();
 }
 
@@ -1299,9 +1303,8 @@ async fn watch_math_assets_are_served_same_origin() {
             .unwrap()
     });
     for (path, marker) in [
-        ("/watch/katex.js", "katex"),
         ("/watch/katex.css", ".katex"),
-        ("/watch/math.js", "watch-math"),
+        ("/watch/style.css", ".watch-fold"),
     ] {
         let response = tokio::task::spawn_blocking(move || http_request(address, "GET", path))
             .await
@@ -1323,7 +1326,9 @@ async fn watch_math_assets_are_served_same_origin() {
         .unwrap()
         .to_ascii_lowercase();
     assert!(page.contains("script-src 'self'"));
+    assert!(page.contains("style-src 'self'"));
     assert!(!page.contains("script-src 'none'"));
+    assert!(!page.contains("unsafe-inline"));
     server.abort();
 }
 

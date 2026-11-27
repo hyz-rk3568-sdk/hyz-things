@@ -7,17 +7,21 @@
   "scripts": {
     "build:ts": "vite build --config frontend/ts/vite.config.ts",
     "typecheck:ts": "tsc -p frontend/ts/tsconfig.json",
-    "build:css": "tailwindcss -i ./frontend/app.css -o ./frontend/router.css --minify",
+    "build:css": "tailwindcss -i ./frontend/app.css -o ./frontend/router.css --minify && cp ./frontend/router.css ./frontend/watch-theme.css",
     "test:e2e": "npm run test:e2e:startup && playwright test",
     "test:e2e:startup": "python3 tools/test-e2e-startup.py",
     "test:e2e:chromium": "HYZ_THINGS_E2E_BROWSER=chromium npm run test:e2e",
     "test:e2e:ui": "playwright test --ui",
-    "test:hardware-camera": "node e2e/camera-hardware.mjs"
+    "test:hardware-camera": "node e2e/camera-hardware.mjs",
+    "build:watch": "vite build --config frontend/watch/vite.config.ts",
+    "typecheck:watch": "tsc -p frontend/watch/tsconfig.json"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.12.1",
     "@playwright/test": "1.62.1",
     "@tailwindcss/cli": "4.3.3",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "daisyui": "5.7.16",
     "katex": "0.16.22",
     "tailwindcss": "4.3.3",
@@ -25,6 +29,11 @@
     "vite": "6.4.1"
   },
   "dependencies": {
-    "@floating-ui/dom": "1.7.4"
+    "@floating-ui/dom": "1.7.4",
+    "dompurify": "^3.5.0",
+    "marked": "^18.3.0",
+    "marked-katex-extension": "^5.1.13",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }

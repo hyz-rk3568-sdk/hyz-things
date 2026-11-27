@@ -3393,16 +3393,17 @@ async fn watch_login_form_accepts_same_origin_and_establishes_admin_session() {
         .unwrap();
     let login_page = client.get(format!("{base}/watch")).send().await.unwrap();
     let page = login_page.text().await.unwrap();
-    assert!(page.contains("name=\"csrf\""));
+    assert!(page.contains("id=\"watch-react-root\""));
+    assert!(page.contains("data-csrf=\"qb-csrf\""));
     let response = client
-        .post(format!("{base}/watch/login"))
+        .post(format!("{base}/api/v1/auth/login"))
         .header("origin", &base)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("csrf=qb-csrf&password=Question-bank-test-password-2026")
+        .header("x-hyz-csrf", "qb-csrf")
+        .json(&serde_json::json!({"password": "Question-bank-test-password-2026"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::SEE_OTHER);
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert!(response
         .headers()
         .get("set-cookie")
@@ -3410,7 +3411,8 @@ async fn watch_login_form_accepts_same_origin_and_establishes_admin_session() {
         .to_str()
         .unwrap()
         .contains("hyz_admin_session="));
-    assert_eq!(response.headers().get("location").unwrap(), "/watch");
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["authenticated"], true);
     server.abort();
 }
 
@@ -3426,10 +3428,8 @@ async fn watch_authenticated_entry_lists_training_modules() {
         .text()
         .await
         .unwrap();
-    for title in ["模块训练", "专项练习", "资料分析", "判断推理", "数量关系"] {
-        assert!(page.contains(title), "missing {title}");
-    }
-    assert!(!page.contains("<script"));
+    assert!(page.contains("id=\"watch-react-root\""));
+    assert!(page.contains("/watch-dist/watch-app.js"));
     server.abort();
 }
 
@@ -3440,21 +3440,15 @@ async fn watch_login_rejects_foreign_origin_and_bad_csrf() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    for (origin, body) in [
-        (
-            "https://evil.example",
-            "csrf=qb-csrf&password=Question-bank-test-password-2026",
-        ),
-        (
-            base.as_str(),
-            "csrf=wrong&password=Question-bank-test-password-2026",
-        ),
+    for (origin, csrf) in [
+        ("https://evil.example", "qb-csrf"),
+        (base.as_str(), "wrong"),
     ] {
         let response = client
-            .post(format!("{base}/watch/login"))
+            .post(format!("{base}/api/v1/auth/login"))
             .header("origin", origin)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(body)
+            .header("x-hyz-csrf", csrf)
+            .json(&serde_json::json!({"password": "Question-bank-test-password-2026"}))
             .send()
             .await
             .unwrap();
@@ -3477,7 +3471,7 @@ async fn watch_direct_navigation_accepts_existing_session() {
         .text()
         .await
         .unwrap();
-    assert!(page.contains("模块训练"));
+    assert!(page.contains("id=\"watch-react-root\""));
     server.abort();
 }
 
@@ -3500,9 +3494,8 @@ async fn watch_question_bank_menu_requires_session_and_exposes_read_views() {
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let text = response.text().await.unwrap();
-        for title in ["我的错题", "我的收藏", "练习记录"] {
-            assert!(text.contains(title));
-        }
+        assert!(text.contains("id=\"watch-react-root\""));
+        assert!(text.contains("/watch-dist/watch-app.js"));
     }
     server.abort();
 }
@@ -3516,14 +3509,26 @@ async fn watch_favorites_list_reads_saved_question_bank_items() {
         .unwrap();
     let response = reqwest::Client::new()
         .get(format!("{base}/watch/module/favorites"))
-        .header("cookie", cookie)
+        .header("cookie", &cookie)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let page = response.text().await.unwrap();
-    assert!(page.contains("示例卷"));
-    assert!(page.contains("019a3d8e-1b32-7a60-9c83-f34217a6e210"));
+    assert!(page.contains("id=\"watch-react-root\""));
+    let data = reqwest::Client::new()
+        .get(format!(
+            "{base}/api/v1/question-bank/practice/questions?mode=favorite"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(data.contains("示例卷"));
+    assert!(data.contains("019a3d8e-1b32-7a60-9c83-f34217a6e210"));
     server.abort();
 }
 
@@ -3535,16 +3540,27 @@ async fn watch_question_detail_shows_real_question_answer_and_explanation() {
         .get(format!(
             "{base}/watch/module/question/019a3d8e-1b32-7a60-9c83-f34217a6e210"
         ))
-        .header("cookie", cookie)
+        .header("cookie", &cookie)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let page = response.text().await.unwrap();
+    assert!(page.contains("id=\"watch-react-root\""));
+    let data = reqwest::Client::new()
+        .get(format!(
+            "{base}/api/v1/question-bank/practice/questions/019a3d8e-1b32-7a60-9c83-f34217a6e210"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     for text in ["题干。", "甲", "B", "秘密解析。", "共享材料。"] {
-        assert!(page.contains(text), "missing {text}");
+        assert!(data.contains(text), "missing {text}");
     }
-    assert!(page.contains("<details class=\"watch-fold\" open><summary>原始解析</summary>"));
     server.abort();
 }
 
@@ -3554,7 +3570,7 @@ async fn watch_question_options_are_rendered_as_markdown() {
     bank.sync().await.unwrap();
     let page = reqwest::Client::new()
         .get(format!(
-            "{base}/watch/module/question/019a3d8e-1b32-7a60-9c83-f34217a6e210"
+            "{base}/api/v1/question-bank/practice/questions/019a3d8e-1b32-7a60-9c83-f34217a6e210"
         ))
         .header("cookie", cookie)
         .send()
@@ -3563,7 +3579,8 @@ async fn watch_question_options_are_rendered_as_markdown() {
         .text()
         .await
         .unwrap();
-    assert!(page.contains("<li class=\"watch-option"));
+    assert!(page.contains("options_markdown"));
+    assert!(page.contains("甲"));
     server.abort();
 }
 
@@ -3585,7 +3602,7 @@ async fn watch_history_navigates_to_its_questions() {
         .unwrap();
     let client = reqwest::Client::new();
     let list = client
-        .get(format!("{base}/watch/module/history"))
+        .get(format!("{base}/api/v1/question-bank/practice/history"))
         .header("cookie", &cookie)
         .send()
         .await
@@ -3594,7 +3611,7 @@ async fn watch_history_navigates_to_its_questions() {
         .await
         .unwrap();
     assert!(list.contains(&session.id));
-    assert!(list.contains("进行中"));
+    assert!(list.contains("active"));
     let detail = client
         .get(format!("{base}/watch/module/record/{}", session.id))
         .header("cookie", &cookie)
@@ -3604,8 +3621,20 @@ async fn watch_history_navigates_to_its_questions() {
         .text()
         .await
         .unwrap();
-    assert!(detail.contains("019a3d8e-1b32-7a60-9c83-f34217a6e210"));
-    assert!(detail.contains(&format!("?record={}", session.id)));
+    assert!(detail.contains("id=\"watch-react-root\""));
+    let data = client
+        .get(format!(
+            "{base}/api/v1/question-bank/practice/sessions/{}",
+            session.id
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(data.contains("019a3d8e-1b32-7a60-9c83-f34217a6e210"));
     server.abort();
 }
 
@@ -3626,7 +3655,9 @@ async fn watch_question_shows_saved_ai_review_and_follow_up() {
             .bind(id).bind(&fingerprint).bind(role).bind(content).execute(&pool).await.unwrap();
     }
     let page = reqwest::Client::new()
-        .get(format!("{base}/watch/module/question/{id}"))
+        .get(format!(
+            "{base}/api/v1/question-bank/practice/questions/{id}/ai"
+        ))
         .header("cookie", cookie)
         .send()
         .await
@@ -3634,24 +3665,9 @@ async fn watch_question_shows_saved_ai_review_and_follow_up() {
         .text()
         .await
         .unwrap();
-    for text in [
-        "AI 解析",
-        "<strong>AI 解题说明</strong>",
-        "为什么？",
-        "因为选项 B",
-    ] {
+    for text in ["**AI 解题说明**", "为什么？", "因为选项 B"] {
         assert!(page.contains(text), "missing {text}");
     }
-    let explanation = page
-        .find("<details class=\"watch-fold\" open><summary>原始解析</summary>")
-        .expect("open original explanation");
-    let ai = page
-        .find(
-            "<details class=\"watch-fold watch-ai watch-question-ai\"><summary>AI 解析与追问</summary>",
-        )
-        .expect("collapsed AI review");
-    assert!(explanation < ai);
-    assert!(page.contains("/watch/question-ai.js"));
     server.abort();
 }
 
@@ -3676,7 +3692,7 @@ async fn watch_module_history_includes_favorite_practice_sessions() {
         .unwrap();
     let client = reqwest::Client::new();
     let list = client
-        .get(format!("{base}/watch/module/history"))
+        .get(format!("{base}/api/v1/question-bank/practice/history"))
         .header("cookie", &cookie)
         .send()
         .await
@@ -3699,16 +3715,16 @@ async fn watch_module_history_includes_favorite_practice_sessions() {
 async fn watch_bad_password_returns_readable_error_without_cookie() {
     let (server, base, _cookie, _ports) = bank_server().await;
     let response = reqwest::Client::new()
-        .post(format!("{base}/watch/login"))
+        .post(format!("{base}/api/v1/auth/login"))
         .header("origin", &base)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("csrf=qb-csrf&password=incorrect")
+        .header("x-hyz-csrf", "qb-csrf")
+        .json(&serde_json::json!({"password": "incorrect"}))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert!(response.headers().get("set-cookie").is_none());
-    assert!(response.text().await.unwrap().contains("登录失败"));
+    assert!(response.text().await.unwrap().contains("error"));
     server.abort();
 }
 
@@ -3850,7 +3866,7 @@ async fn watch_question_images_load_through_authenticated_asset_route() {
     let client = reqwest::Client::new();
     let page = client
         .get(format!(
-            "{base}/watch/module/question/019a3d8e-1b32-7a60-9c83-f34217a6e210"
+            "{base}/api/v1/question-bank/practice/questions/019a3d8e-1b32-7a60-9c83-f34217a6e210"
         ))
         .header("cookie", &cookie)
         .send()
@@ -3860,7 +3876,7 @@ async fn watch_question_images_load_through_authenticated_asset_route() {
         .await
         .unwrap();
     let asset = format!("/api/v1/question-bank/assets/{}.png", "a".repeat(64));
-    assert!(page.contains(&asset));
+    assert!(page.contains(&format!("hyz-bank-asset:{}.png", "a".repeat(64))));
     assert_eq!(
         client
             .get(format!("{base}{asset}"))
@@ -3925,13 +3941,13 @@ async fn watch_reads_do_not_modify_study_data_and_reject_cross_site_requests() {
 async fn watch_reports_unavailable_ai_service_instead_of_an_empty_list() {
     let (server, base, cookie, _ports) = bank_server().await;
     let response = reqwest::Client::new()
-        .get(format!("{base}/watch/data-analysis/history"))
+        .get(format!("{base}/api/v1/study/data-analysis/history"))
         .header("cookie", cookie)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(response.text().await.unwrap().contains("练习记录暂不可用"));
+    assert!(!response.text().await.unwrap().is_empty());
     server.abort();
 }
 
@@ -3957,7 +3973,9 @@ async fn watch_wrong_list_reads_actual_incorrect_attempts() {
         .unwrap();
     bank.submit_practice(&session.id).await.unwrap();
     let page = reqwest::Client::new()
-        .get(format!("{base}/watch/module/wrong"))
+        .get(format!(
+            "{base}/api/v1/question-bank/practice/questions?mode=wrong"
+        ))
         .header("cookie", cookie)
         .send()
         .await
@@ -3967,5 +3985,32 @@ async fn watch_wrong_list_reads_actual_incorrect_attempts() {
         .unwrap();
     assert!(page.contains(id));
     assert!(page.contains("示例卷"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn legacy_watch_script_and_login_endpoints_are_not_exposed() {
+    let (server, base, cookie, _ports) = bank_server().await;
+    let client = reqwest::Client::new();
+    for path in [
+        "/watch/ai.js",
+        "/watch/math.js",
+        "/watch/question-ai.js",
+        "/watch/swipe.js",
+    ] {
+        let response = client
+            .get(format!("{base}{path}"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
+    let response = client
+        .post(format!("{base}/watch/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
     server.abort();
 }
