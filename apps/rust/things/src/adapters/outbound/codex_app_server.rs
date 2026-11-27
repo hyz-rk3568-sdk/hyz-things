@@ -293,25 +293,20 @@ fn output_schema() -> Value {
     let question = json!({
         "type":"object",
         "properties":{
-            "question":{"type":"string"},
-            "options":{"type":"array","items":{"type":"string"}},
-            "correct_index":{"type":"integer"},
-            "answer":{"type":"string"},
-            "explanation":{"type":"string"},
-            "skill":{"type":"string"},
-            "source_kind":{"type":"string","enum":["wrong","knowledge"]},
-            "target_id":{"type":"string"},
-            "evidence":{"type":"string"}
+            "question":{"type":"string","description":"完整题干"},
+            "options":{"type":"array","items":{"type":"string"},"minItems":4,"maxItems":4,"description":"按 A、B、C、D 顺序排列的四个选项"},
+            "correct_index":{"type":"integer","minimum":0,"maximum":3,"description":"正确选项下标：A=0、B=1、C=2、D=3"},
+            "explanation":{"type":"string","description":"包含所用材料数据与计算方法的解析"},
+            "target_id":{"type":"string","description":"本题对应的指定卡片 UUID"}
         },
-        "required":["question","options","correct_index","answer",
-                    "explanation","skill","source_kind","target_id","evidence"],
+        "required":["target_id","question","options","correct_index","explanation"],
         "additionalProperties":false
     });
     json!({
         "type":"object",
         "properties":{
-            "material_text":{"type":"string"},
-            "questions":{"type":"array","items":question}
+            "material_text":{"type":"string","description":"完整统计材料正文"},
+            "questions":{"type":"array","minItems":5,"maxItems":5,"items":question}
         },
         "required":["material_text","questions"],
         "additionalProperties":false
@@ -1147,27 +1142,28 @@ mod tests {
     fn output_schema_accepts_complete_codex_questions() {
         let schema = output_schema();
         assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(
-            schema["properties"]["questions"]["items"]["properties"]["source_kind"]["enum"],
-            json!(["wrong", "knowledge"])
-        );
-        assert!(schema["properties"]["questions"]["items"]["required"]
+        assert_eq!(schema["properties"]["questions"]["minItems"], 5);
+        assert_eq!(schema["properties"]["questions"]["maxItems"], 5);
+        let fields = schema["properties"]["questions"]["items"]["required"]
             .as_array()
-            .unwrap()
-            .iter()
-            .any(|name| name == "source_kind"));
+            .unwrap();
+        assert_eq!(fields.len(), 5);
+        for field in [
+            "target_id",
+            "question",
+            "options",
+            "correct_index",
+            "explanation",
+        ] {
+            assert!(fields.contains(&json!(field)));
+        }
+        for field in ["source_kind", "skill", "answer", "evidence"] {
+            assert!(schema["properties"]["questions"]["items"]["properties"][field].is_null());
+        }
         assert_eq!(
             schema["properties"]["questions"]["items"]["additionalProperties"],
             false
         );
-        let fields = schema["properties"]["questions"]["items"]["required"]
-            .as_array()
-            .unwrap();
-        assert_eq!(fields.len(), 9);
-        assert!(fields.contains(&json!("target_id")));
-        assert!(fields.contains(&json!("options")));
-        assert!(fields.contains(&json!("correct_index")));
-        assert!(schema["properties"]["questions"]["items"]["properties"]["operation"].is_null());
     }
 
     #[test]

@@ -5,8 +5,8 @@ use super::codex_app_server::{
 };
 use super::generation_events;
 use crate::domain::data_analysis::{
-    select_material_batch, topic_scope, Material, RelatedCardSnapshot, VerifiedQuestion,
-    QUIZ_GROUPS, QUIZ_PER_GROUP, QUIZ_SECONDS, TOPICS,
+    select_material_batch, topic_scope, GeneratedCard, GeneratedQuestion, Material,
+    RelatedCardSnapshot, VerifiedQuestion, QUIZ_GROUPS, QUIZ_PER_GROUP, QUIZ_SECONDS, TOPICS,
 };
 use crate::domain::vcnt::{delta_vcnt, CardSchedule};
 use serde::{Deserialize, Serialize};
@@ -534,8 +534,7 @@ fn analysis_generation_prompt(
         r#"【固定规则 / 应用端约束】
 你是 hyz 的公务员行测资料分析命题 Agent。先读取仓库 .agents/skills/行测做题/SKILL.md 及其资料分析参考，自行在仓库 flashcards 目录中按 UUID 查找并读取下方五张指定 Flashcard；找不到时报告错误，不得换卡。
 生成一篇自洽统计材料和恰好5道四选一题，唯一正确，答案与解析一致，材料只包含统计事实。
-必须使用 Codex 输出 Schema；每道题的 target_id 必须是一个不同的指定卡片 UUID，skill、source_kind 必须与该卡片一致；不得自行选卡、替换卡片或引用额外卡片补位。
-联网参考可验证来源的国考、省考真题材料风格，不照搬原题与数字。
+必须使用 Codex 输出 Schema；每道题的 target_id 必须是一个不同的指定卡片 UUID，不得自行选卡、替换卡片或引用额外卡片补位。输出格式见下方，不需要读取应用源码。
 
 【本轮动态上下文】
 本次是4篇×5题的第 {group_no} 篇；统计主题「{topic}」，参考指标范围：「{topic_scope}」。
@@ -551,7 +550,8 @@ fn analysis_generation_prompt(
 【用户出题要求 / 自定义】
 {user_prompt}
 
-只输出 Schema 对应的 JSON，不输出解释性前言。"#,
+输出 JSON 的 material_text 是整篇材料正文；questions 是恰好5题的数组。每题包含 target_id、question、options、correct_index、explanation。options 按 A、B、C、D 顺序给出4个选项；correct_index 从 0 到 3，分别对应 A、B、C、D。explanation 写明所用材料数据与计算方法。
+格式示例（只示意字段，实际必须输出5题）：{{"material_text":"统计材料正文","questions":[{{"target_id":"指定卡片UUID","question":"题干","options":["选项A","选项B","选项C","选项D"],"correct_index":0,"explanation":"使用的数据与计算方法"}}]}}。只输出 JSON，不输出解释性前言。"#,
         group_no = group_no,
         topic = topic,
         topic_scope = topic_scope,
@@ -1410,13 +1410,6 @@ impl DataAnalysisService {
             .turn_cancellable_stream(&prompt, cancellation, sink)
             .await?;
         #[derive(Deserialize)]
-        struct GeneratedQuestion {
-            #[serde(flatten)]
-            question: VerifiedQuestion,
-            source_kind: String,
-            target_id: String,
-        }
-        #[derive(Deserialize)]
         struct Batch {
             material_text: String,
             questions: Vec<GeneratedQuestion>,
@@ -1426,10 +1419,7 @@ impl DataAnalysisService {
         // Structural safety only: protect fixed UI indexing. No math/content
         // verification and no answer rewriting by hyz-things.
         if batch.questions.len() != QUIZ_PER_GROUP
-            || batch
-                .questions
-                .iter()
-                .any(|q| q.question.correct_index >= 4)
+            || batch.questions.iter().any(|q| q.correct_index >= 4)
         {
             return Err("Codex 返回的试卷结构不完整（需要5题，每题4个选项）".into());
         }
@@ -1447,22 +1437,19 @@ impl DataAnalysisService {
                 .iter()
                 .find(|t| t.target_id == generated.target_id)
                 .expect("target IDs checked above");
-            if generated.source_kind != target.card.source_kind.as_str()
-                || generated.question.skill != target.card.category
-            {
-                return Err("Codex 返回的卡片分类或来源与指定目标不符，请重试".into());
-            }
-            let mut question = generated.question;
-            // Trusted provenance comes from the frozen SQLite selection, not AI.
-            question.skill = target.card.category.clone();
-            question.card_id = Some(target.card.id.clone());
-            question.card_path = Some(target.card.card_path.clone());
-            question.source_kind = Some(target.card.source_kind.as_str().to_owned());
-            question.source_hash = Some(target.card.source_hash.clone());
-            question.related_card = Some(RelatedCardSnapshot {
-                front: target.card.front_markdown.clone(),
-                back: target.card.back_markdown.clone(),
-            });
+            let question = generated
+                .into_verified(GeneratedCard {
+                    id: target.card.id.clone(),
+                    path: target.card.card_path.clone(),
+                    hash: target.card.source_hash.clone(),
+                    skill: target.card.category.clone(),
+                    source_kind: target.card.source_kind.as_str().to_owned(),
+                    snapshot: RelatedCardSnapshot {
+                        front: target.card.front_markdown.clone(),
+                        back: target.card.back_markdown.clone(),
+                    },
+                })
+                .map_err(str::to_owned)?;
             questions.push(question);
         }
         let mut material = context;
@@ -1990,6 +1977,11 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("保持中等难度"), "{prompt}");
+        assert!(!prompt.contains("联网参考"), "{prompt}");
+        assert!(prompt.contains("correct_index 从 0 到 3"), "{prompt}");
+        assert!(prompt.contains("\"material_text\""), "{prompt}");
+        assert!(!prompt.contains("source_kind 必须"), "{prompt}");
+        assert!(prompt.contains("不需要读取应用源码"), "{prompt}");
     }
 
     #[tokio::test]

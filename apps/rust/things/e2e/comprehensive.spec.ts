@@ -736,7 +736,8 @@ test("iPad comprehensive 20-question flow with answer save and submit", async ({
           options:["1000亿元","1042亿元","1100亿元","1200亿元"],
           chosen:answers[i],correct_index:0,answer:"1000亿元",
           explanation:"基期量为现期量除以增长因子",topic:topics[Math.floor(i/5)],
-          skill:"基期量",evidence:"2025年某项业务量为1200亿元，同比增长15.2%。",
+          skill:"基期量",evidence:i === 1 ? "2025年某项业务量为1200亿元，同比增长15.2%。" : "",
+          card_path:i < 2 ? "flashcards/资料分析/cards.md" : null,card_id:i < 2 ? "fixture-card" : null,
         }))};
       submittedResult=result;
     }
@@ -967,11 +968,18 @@ test("iPad comprehensive 20-question flow with answer save and submit", async ({
   await expect(page.getByTestId("analysis-review-choice").nth(0)).toHaveAttribute("data-state","correct");
   await expect(page.getByTestId("analysis-explanation")).toContainText("基期量");
   await expect(page.getByTestId("analysis-explanation")).toHaveCSS("font-size", "16px");
+  await page.getByText("查看 Flashcard 来源", {exact:true}).click();
+  await expect(page.getByTestId("analysis-review-content")).toContainText("flashcards/资料分析/cards.md");
+  await expect(page.getByText("查看原始数据证据", {exact:true})).toHaveCount(0);
   await page.getByRole("button",{name:"下一题"}).click();
+  await page.getByText("查看原始数据证据", {exact:true}).click();
+  await expect(page.getByTestId("analysis-review-content")).toContainText("2025年某项业务量为1200亿元");
   await expect(page.getByTestId("analysis-review-choice").nth(1)).toHaveAttribute("data-state","wrong");
   await expect(page.getByTestId("analysis-review-choice").nth(0)).toHaveAttribute("data-state","correct");
   await page.getByRole("button",{name:"下一题"}).click();
   await expect(page.getByTestId("analysis-review-status")).toContainText("未答");
+  await expect(page.getByText("查看 Flashcard 来源", {exact:true})).toHaveCount(0);
+  await expect(page.getByText("查看原始数据证据", {exact:true})).toHaveCount(0);
   await expect(page.getByTestId("analysis-review-choice").nth(0)).toHaveAttribute("data-state","correct");
   await expect(page.getByTestId("analysis-review-choice").nth(1)).toHaveAttribute("data-state","neutral");
   await page.getByRole("button",{name:"查看练习记录"}).click();

@@ -54,6 +54,52 @@ pub struct RelatedCardSnapshot {
     pub back: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedQuestion {
+    pub target_id: String,
+    pub question: String,
+    pub options: [String; 4],
+    pub correct_index: usize,
+    pub explanation: String,
+}
+
+pub struct GeneratedCard {
+    pub id: String,
+    pub path: String,
+    pub hash: String,
+    pub skill: String,
+    pub source_kind: String,
+    pub snapshot: RelatedCardSnapshot,
+}
+
+impl GeneratedQuestion {
+    pub fn into_verified(self, card: GeneratedCard) -> Result<VerifiedQuestion, &'static str> {
+        if self.target_id != card.id {
+            return Err("题目卡片与指定目标不一致");
+        }
+        let answer = self
+            .options
+            .get(self.correct_index)
+            .ok_or("答案下标无效")?
+            .clone();
+        Ok(VerifiedQuestion {
+            question: self.question,
+            options: self.options,
+            correct_index: self.correct_index,
+            answer,
+            explanation: self.explanation,
+            skill: card.skill,
+            evidence: String::new(),
+            card_id: Some(card.id),
+            card_path: Some(card.path),
+            source_kind: Some(card.source_kind),
+            source_hash: Some(card.hash),
+            related_card: Some(card.snapshot),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifiedQuestion {
     pub question: String,
@@ -121,6 +167,66 @@ mod tests {
             topic: topic.to_owned(),
             text: "全年粮食产量71488万吨，比上年增加838万吨，增产1.2%。".into(),
         }
+    }
+
+    #[test]
+    fn generated_question_accepts_only_content_fields() {
+        let question: GeneratedQuestion = serde_json::from_value(serde_json::json!({
+            "target_id": "card-1", "question": "去年业务量是多少？", "options": ["1", "2", "3", "4"],
+            "correct_index": 1, "explanation": "今年除以增长倍数"
+        })).expect("generated questions do not need server-owned metadata");
+        assert_eq!(question.options[question.correct_index], "2");
+    }
+
+    #[test]
+    fn generated_question_uses_selected_card_and_derived_answer() {
+        let question: GeneratedQuestion = serde_json::from_value(serde_json::json!({
+            "target_id": "card-1", "question": "题干", "options": ["甲", "乙", "丙", "丁"],
+            "correct_index": 1, "explanation": "解析"
+        }))
+        .unwrap();
+        let card = GeneratedCard {
+            id: "card-1".into(),
+            path: "cards.md".into(),
+            hash: "hash".into(),
+            skill: "增长率".into(),
+            source_kind: "wrong".into(),
+            snapshot: RelatedCardSnapshot {
+                front: "方法".into(),
+                back: "步骤".into(),
+            },
+        };
+        let saved = question.into_verified(card).unwrap();
+        assert_eq!(saved.answer, "乙");
+        assert_eq!(saved.skill, "增长率");
+        assert_eq!(saved.source_kind.as_deref(), Some("wrong"));
+        assert_eq!(saved.card_id.as_deref(), Some("card-1"));
+        assert!(saved.evidence.is_empty());
+    }
+
+    #[test]
+    fn generated_question_rejects_unplanned_card_and_invalid_answer() {
+        let card = || GeneratedCard {
+            id: "card-1".into(),
+            path: "cards.md".into(),
+            hash: "hash".into(),
+            skill: "增长率".into(),
+            source_kind: "wrong".into(),
+            snapshot: RelatedCardSnapshot {
+                front: "方法".into(),
+                back: "步骤".into(),
+            },
+        };
+        let value = serde_json::json!({
+            "target_id": "card-1", "question": "题干", "options": ["甲", "乙", "丙", "丁"],
+            "correct_index": 1, "explanation": "解析"
+        });
+        let mut wrong_card: GeneratedQuestion = serde_json::from_value(value.clone()).unwrap();
+        wrong_card.target_id = "other-card".into();
+        assert!(wrong_card.into_verified(card()).is_err());
+        let mut wrong_answer: GeneratedQuestion = serde_json::from_value(value).unwrap();
+        wrong_answer.correct_index = 4;
+        assert!(wrong_answer.into_verified(card()).is_err());
     }
 
     #[test]

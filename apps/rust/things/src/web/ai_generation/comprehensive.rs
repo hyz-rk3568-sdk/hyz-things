@@ -1118,18 +1118,22 @@ pub(crate) fn comprehensive_training(props: &ComprehensiveProps) -> Html {
                     <div class="study-markdown mt-2 whitespace-pre-wrap text-base leading-7 text-base-content/75" data-testid="analysis-explanation">
                         {render_markdown(&q.explanation, "")}
                     </div>
-                    <details class="mt-3 text-xs">
-                        <summary class="cursor-pointer">{"查看原始数据证据"}</summary>
-                        <p class="mt-2 whitespace-pre-wrap text-sm leading-6">{q.evidence.clone()}</p>
-                        {if let Some(path) = q.card_path.as_ref() {
-                            html! {
-                                <p class="mt-2 break-all leading-6">
-                                    {"Flashcard 来源："}{path.clone()}
-                                    {q.card_id.as_ref().map(|id| format!("（{id}）")).unwrap_or_default()}
-                                </p>
+                    if !q.evidence.trim().is_empty() || q.card_path.is_some() {
+                        <details class="mt-3 text-xs">
+                            <summary class="cursor-pointer">{if q.evidence.trim().is_empty() {"查看 Flashcard 来源"} else {"查看原始数据证据"}}</summary>
+                            if !q.evidence.trim().is_empty() {
+                                <p class="mt-2 whitespace-pre-wrap text-sm leading-6">{q.evidence.clone()}</p>
                             }
-                        } else { html! {} }}
-                    </details>
+                            {if let Some(path) = q.card_path.as_ref() {
+                                html! {
+                                    <p class="mt-2 break-all leading-6">
+                                        {"Flashcard 来源："}{path.clone()}
+                                        {q.card_id.as_ref().map(|id| format!("（{id}）")).unwrap_or_default()}
+                                    </p>
+                                }
+                            } else { html! {} }}
+                        </details>
+                    }
                 </div>
             </div>
         };
